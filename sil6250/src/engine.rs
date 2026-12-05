@@ -214,6 +214,7 @@ const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
 const CAPTURE_ATTEMPTS: u32 = 6;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const IMAGE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_MAX_WOULD_BLOCKS: usize = 64;
 
 // Windows waits ~100 ms before sending the key, up to 500 ms for its ack, and
@@ -247,6 +248,7 @@ struct EngineShared {
     hs_leftover_len: usize,
     hs_leftover_off: usize,
     handshake_deadline: Option<Instant>,
+    image_deadline: Option<Instant>,
     // handshake-phase TLS transcript (diagnostics)
     hs_trace: Vec<(TlsDir, Vec<u8>)>,
     hs_trace_len: usize,
@@ -481,9 +483,10 @@ fn resp_len(data_len: usize) -> usize {
     (SC_RX_OFF + data_len + 4 + 7) & !7
 }
 
-fn read_key_id(dev: &mut PetaicDev) -> Option<Vec<u8>> {
+fn read_key_id(dev: &mut PetaicDev, deadline: Option<Instant>) -> Option<Vec<u8>> {
     let tx = [0u8; 7];
     let mut rx = Zeroizing::new([0u8; 256]);
+    let timeout_ms = bounded_timeout(deadline, 500).ok()?;
     dev.xfer_raw(
         PETAIT_CMD_KEY_ID,
         0x01,
@@ -493,7 +496,7 @@ fn read_key_id(dev: &mut PetaicDev) -> Option<Vec<u8>> {
         &tx,
         &mut rx[..],
         0,
-        0,
+        timeout_ms,
         0,
     )
     .ok()
@@ -506,19 +509,22 @@ fn send_psk(
     blob: &[u8; psk::PSK_BLOB_LEN],
     verbose: bool,
     att: &mut HandshakeAttempt,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
     let (be32, payload) = psk::set_psk_args(blob);
     let payload = Zeroizing::new(payload);
     let mut rx = Zeroizing::new([0u8; 64]);
+    let ack_ms = bounded_timeout(deadline, SET_PSK_ACK_MS)?;
     // One try only: a missing ack is the caller's cue to fall back, not to
     // push the key again.
     dev.xfer_raw(
         PETAIT_CMD_SET_PSK, psk::SET_PSK_DIR, psk::SET_PSK_WIDTH, psk::SET_PSK_OUTER, be32,
-        &payload[..], &mut rx[..], 1, SET_PSK_ACK_MS, 0,
+        &payload[..], &mut rx[..], 1, ack_ms, 0,
     )?;
     // The level IRQ can fire on the previous transaction's leftover and hand
     // us that response again; give the real answer one more window.
     if rx[0] != 0x5a || rx[1] != PETAIT_CMD_SET_PSK {
+        let retry_ms = bounded_timeout(deadline, SET_PSK_ACK_MS)?;
         let _ = dev.xfer_raw(
             0,
             0,
@@ -528,7 +534,7 @@ fn send_psk(
             &[],
             &mut rx[..],
             1,
-            SET_PSK_ACK_MS,
+            retry_ms,
             PETAIC_XFER_READ_ONLY,
         );
         dev.check_control()?;
@@ -555,19 +561,23 @@ fn sc_prelude(
     blob: Option<&[u8; psk::PSK_BLOB_LEN]>,
     verbose: bool,
     att: &mut HandshakeAttempt,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
     let tx = [0u8; 11];
     let mut rx = Zeroizing::new([0u8; 256]);
-    if !skip_20
-        && dev
-            .xfer_raw(PETAIT_CMD_MODULE_INFO, 0x01, 0x04, 0x13, 128, &tx[..7], &mut rx[..], 0, 0, 0)
+    if !skip_20 {
+        let t = bounded_timeout(deadline, 500)?;
+        if dev
+            .xfer_raw(PETAIT_CMD_MODULE_INFO, 0x01, 0x04, 0x13, 128, &tx[..7], &mut rx[..], 0, t, 0)
             .is_ok()
-    {
-        att.module_info = Some(rx[..resp_len(128)].to_vec());
+        {
+            att.module_info = Some(rx[..resp_len(128)].to_vec());
+        }
     }
     let reg01: &[u8] = &[0x01, 0x08, 0xff, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let _ = dev.xfer_raw(0x01, 0x00, 0x08, 0x17, 0x08, reg01, &mut rx[..], 0, 0, 0);
-    att.key_id_before = read_key_id(dev);
+    let t = bounded_timeout(deadline, 500)?;
+    let _ = dev.xfer_raw(0x01, 0x00, 0x08, 0x17, 0x08, reg01, &mut rx[..], 0, t, 0);
+    att.key_id_before = read_key_id(dev, deadline);
     if verbose {
         // All zeros on a sensor that has not been keyed since power-up.
         match att.key_id_before.as_deref().and_then(psk::key_id_from_response) {
@@ -577,9 +587,10 @@ fn sc_prelude(
     }
     if let Some(blob) = blob {
         dev.pause(Duration::from_millis(SET_PSK_PRE_MS))?;
-        send_psk(dev, blob, verbose, att)?;
+        send_psk(dev, blob, verbose, att, deadline)?;
     }
-    if dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx[..], 0, 0, 0).is_ok() {
+    let t = bounded_timeout(deadline, 500)?;
+    if dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx[..], 0, t, 0).is_ok() {
         att.turn_on_tls = Some(rx[..resp_len(1)].to_vec());
     }
     if blob.is_some() {
@@ -598,9 +609,10 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
         let region = [((IMG_BULK0_LEN >> 8) & 0xff) as u8, 0, 0, 0, 0, 0, 0];
         let mut result = Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
         for _ in 0..IMG_BULK0_RETRIES {
+            let timeout_ms = bounded_timeout(e.image_deadline, 400)?;
             result = e.dev.xfer_raw(
                 PETAIT_CMD_TLS_DATA, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT,
-                PETAIT_OUTER_TYPE_STD, IMG_BULK0_LEN & 0xff, &region, &mut rx[..], 1, 400, 0,
+                PETAIT_OUTER_TYPE_STD, IMG_BULK0_LEN & 0xff, &region, &mut rx[..], 1, timeout_ms, 0,
             );
             match &result {
                 Err(e2) if e2.raw_os_error() == Some(nix::libc::ETIMEDOUT) => continue,
@@ -618,7 +630,8 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
         let mut result = Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
         for _ in 0..IMG_CONT_RETRIES {
             e.dev.pause(Duration::from_millis(40))?;
-            result = e.dev.xfer_raw(0, 0, 0, 0, 0, &[], &mut rx[..], 2, 700, PETAIC_XFER_READ_ONLY);
+            let timeout_ms = bounded_timeout(e.image_deadline, 700)?;
+            result = e.dev.xfer_raw(0, 0, 0, 0, 0, &[], &mut rx[..], 2, timeout_ms, PETAIC_XFER_READ_ONLY);
             match &result {
                 Err(e2) if e2.raw_os_error() == Some(nix::libc::ETIMEDOUT) => continue,
                 Err(_) => break,
@@ -799,6 +812,7 @@ impl Engine {
                 hs_leftover_len: 0,
                 hs_leftover_off: 0,
                 handshake_deadline: None,
+                image_deadline: None,
                 hs_trace: Vec::new(),
                 hs_trace_len: 0,
             }),
@@ -913,6 +927,7 @@ impl Engine {
             plan.blob.as_ref(),
             verbose,
             &mut att,
+            Some(deadline),
         );
         let res = match prelude {
             Ok(()) => {
@@ -938,7 +953,7 @@ impl Engine {
         att.identity = psk::client_psk_identity(&from_sensor);
 
         if self.key_id_readback {
-            att.key_id_after = read_key_id(&mut self.shared.dev);
+            att.key_id_after = read_key_id(&mut self.shared.dev, Some(deadline));
             if verbose {
                 let id = att.key_id_after.as_deref().and_then(psk::key_id_from_response);
                 eprintln!(
@@ -1081,20 +1096,30 @@ impl Engine {
 
         let mut plain = Zeroizing::new([0u8; IMG_TOTAL]);
         let mut off = 0usize;
-        let ssl = self.session.as_mut().unwrap();
-        while off < IMG_TOTAL {
-            match ssl.read(&mut plain[off..]) {
-                Ok(0) => return Err(io::Error::from_raw_os_error(nix::libc::EIO)),
-                Ok(n) => off += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // Image read timed out after request_image(): the TLS stream
-                    // may be desynced, so return EIO to trigger session_drop() + retry
-                    // rather than ETIMEDOUT (which capture_frame treats as "no finger").
+        let deadline = Instant::now() + IMAGE_TRANSFER_TIMEOUT;
+        self.shared.image_deadline = Some(deadline);
+        let read_res = (|| -> io::Result<()> {
+            let ssl = self.session.as_mut().unwrap();
+            while off < IMG_TOTAL {
+                if Instant::now() >= deadline {
                     return Err(io::Error::from_raw_os_error(nix::libc::EIO));
                 }
-                Err(e) => return Err(e),
+                match ssl.read(&mut plain[off..]) {
+                    Ok(0) => return Err(io::Error::from_raw_os_error(nix::libc::EIO)),
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // Image read timed out after request_image(): the TLS stream
+                        // may be desynced, so return EIO to trigger session_drop() + retry
+                        // rather than ETIMEDOUT (which capture_frame treats as "no finger").
+                        return Err(io::Error::from_raw_os_error(nix::libc::EIO));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-        }
+            Ok(())
+        })();
+        self.shared.image_deadline = None;
+        read_res?;
 
         let want = checksum(&plain[..IMG_SIZE]);
         let got = u32::from_le_bytes(plain[IMG_SIZE..IMG_SIZE + 4].try_into().unwrap());

@@ -15,7 +15,7 @@
 use std::io;
 use zeroize::Zeroizing;
 
-use crate::proto::{PETAIT_CMD_KEY_ID, PETAIT_CMD_SET_PSK};
+use crate::proto::{parse_rx_response, PETAIT_CMD_KEY_ID, PETAIT_CMD_SET_PSK};
 
 pub const PSK_LEN: usize = 32;
 pub const PSK_SALT_LEN: usize = 8;
@@ -36,7 +36,6 @@ pub const SET_PSK_WIDTH: u8 = PSK_BLOB_LEN as u8;
 pub const SET_PSK_OUTER: u8 = 0x8f;
 const SET_PSK_PAYLOAD: usize = PSK_BLOB_LEN - 1 + 4;
 
-const RX_OFF: usize = 7; // data window offset in raw mailbox reads
 const OP_ACK: u8 = 0x06;
 const ACK_OK: u8 = 0xaa;
 
@@ -129,19 +128,12 @@ pub fn set_psk_args(blob: &[u8; PSK_BLOB_LEN]) -> (u32, [u8; SET_PSK_PAYLOAD]) {
 
 /// True if a raw mailbox read is the sensor's "key accepted" answer to 0x27.
 pub fn is_set_psk_ack(rx: &[u8]) -> bool {
-    rx.len() > RX_OFF
-        && rx[0] == 0x5a
-        && rx[1] == PETAIT_CMD_SET_PSK
-        && rx[2] == OP_ACK
-        && rx[RX_OFF] == ACK_OK
+    parse_rx_response(rx, PETAIT_CMD_SET_PSK, OP_ACK) == Some(&[ACK_OK])
 }
 
 /// The 64 data bytes of a raw cmd 0x28 mailbox read.
 pub fn key_id_from_response(rx: &[u8]) -> Option<&[u8]> {
-    if rx.len() < RX_OFF + KEY_ID_LEN || rx[0] != 0x5a || rx[1] != PETAIT_CMD_KEY_ID {
-        return None;
-    }
-    Some(&rx[RX_OFF..RX_OFF + KEY_ID_LEN])
+    parse_rx_response(rx, PETAIT_CMD_KEY_ID, 0x04).filter(|data| data.len() == KEY_ID_LEN)
 }
 
 /// Constant-time equality check for PSK identities and key IDs.
@@ -315,6 +307,9 @@ mod tests {
         let mut bad = ack;
         bad[2] = 0x04;
         assert!(!is_set_psk_ack(&bad));
+        let mut bad = ack;
+        bad[12] ^= 0x01; // corrupted checksum
+        assert!(!is_set_psk_ack(&bad));
         assert!(!is_set_psk_ack(&ack[..7]));
         assert!(!is_set_psk_ack(&[0xff; 16]));
     }
@@ -323,8 +318,14 @@ mod tests {
     fn key_id_response() {
         let mut rx = [0u8; 80];
         rx[..4].copy_from_slice(&[0x5a, 0x28, 0x04, 0x40]);
+        let ck0 = crate::proto::checksum(&rx[..75]);
+        rx[75..79].copy_from_slice(&ck0.to_le_bytes());
         assert_eq!(key_id_from_response(&rx), Some(&[0u8; KEY_ID_LEN][..]));
         rx[7..71].copy_from_slice(&key_id_data(&WINDOWS_KEY));
+        // Stale checksum must be rejected.
+        assert_eq!(key_id_from_response(&rx), None);
+        let ck1 = crate::proto::checksum(&rx[..75]);
+        rx[75..79].copy_from_slice(&ck1.to_le_bytes());
         assert_eq!(key_id_from_response(&rx), Some(&key_id_data(&WINDOWS_KEY)[..]));
         rx[1] = 0x20;
         assert_eq!(key_id_from_response(&rx), None);

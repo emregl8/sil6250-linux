@@ -4,14 +4,17 @@
 use std::fs::{File, OpenOptions};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
 
 use crate::control::OperationControl;
-use crate::proto::{build_frame, build_frame_ex, parse_frame, PETAIT_CMD_SET_PSK, PETAIT_OUTER_TYPE_STD};
+use crate::proto::{
+    build_frame, build_frame_ex, parse_frame, parse_rx_response, PETAIT_CMD_SET_PSK,
+    PETAIT_OUTER_TYPE_STD,
+};
 
 // ---- ioctl definitions (sil6250_uapi.h) ------------------------------------
 
@@ -77,6 +80,13 @@ fn is_psk_frame(frame: &[u8]) -> bool {
         || matches!(frame.first(), Some(0x5a)) && frame.get(1) == Some(&PETAIT_CMD_SET_PSK)
 }
 
+fn lock_device_fd(fd: RawFd) -> std::io::Result<()> {
+    if unsafe { nix::libc::flock(fd, nix::libc::LOCK_EX | nix::libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // ---- device ----------------------------------------------------------------
 
 pub struct PetaicDev {
@@ -105,8 +115,9 @@ impl PetaicDev {
         if !file.metadata()?.file_type().is_char_device() {
             return Err(std::io::Error::from_raw_os_error(nix::libc::ENOTTY));
         }
-        let opened_offset = sleep_offset()?;
         let fd = file.as_raw_fd();
+        lock_device_fd(fd)?;
+        let opened_offset = sleep_offset()?;
 
         let sz = unsafe {
             let mut val: u32 = 0;
@@ -333,16 +344,13 @@ impl PetaicDev {
             if Self::dead_window(&rx[..read_len]) {
                 continue;
             }
-            // Win-style success: OutputBuffer at offset 7
-            if rx[0] == 0x5A
-                && rx[1] == cmd
-                && rx[2] == 0x04
-                && expected_rx_len > 0
-                && 7 + expected_rx_len <= read_len
-            {
-                self.strobe_read_done()?;
-                rx_buf[..expected_rx_len].copy_from_slice(&rx[7..7 + expected_rx_len]);
-                return Ok(expected_rx_len);
+            // Win-style success: OutputBuffer at offset 7 with verified length and checksum.
+            if let Some(data) = parse_rx_response(&rx[..read_len], cmd, 0x04) {
+                if expected_rx_len > 0 && data.len() >= expected_rx_len {
+                    self.strobe_read_done()?;
+                    rx_buf[..expected_rx_len].copy_from_slice(&data[..expected_rx_len]);
+                    return Ok(expected_rx_len);
+                }
             }
             if let Some(f) = parse_frame(&rx[..read_len]) {
                 if f.cmd == cmd && f.checksum_ok {
@@ -506,5 +514,24 @@ mod tests {
 
         let _ = std::fs::remove_file(&regular);
         let _ = std::fs::remove_file(&link);
+    }
+
+    #[test]
+    fn exclusive_device_lock_prevents_concurrent_access() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("sil6250-test-flock-{pid}"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"").unwrap();
+
+        let f1 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let f2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        lock_device_fd(f1.as_raw_fd()).unwrap();
+        let err = lock_device_fd(f2.as_raw_fd()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(f1);
+        lock_device_fd(f2.as_raw_fd()).unwrap();
+        drop(f2);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

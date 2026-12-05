@@ -125,6 +125,29 @@ pub fn build_frame(
     )
 }
 
+/// Parse a sensor mailbox response (`0x5A cmd op len_le16 0x00 0x00 <data> <4-byte trailer> <le32 checksum>`).
+pub fn parse_rx_response(buf: &[u8], expected_cmd: u8, expected_op: u8) -> Option<&[u8]> {
+    const RX_HEADER: usize = 7;
+    const RX_TRAILER: usize = 4;
+    if buf.len() < RX_HEADER + RX_TRAILER + CHECKSUM_SIZE {
+        return None;
+    }
+    if buf[0] != INNER_MAGIC || buf[1] != expected_cmd || buf[2] != expected_op {
+        return None;
+    }
+    let data_len = (buf[3] as usize) | ((buf[4] as usize) << 8);
+    let ck_off = RX_HEADER.checked_add(data_len)?.checked_add(RX_TRAILER)?;
+    let total = ck_off.checked_add(CHECKSUM_SIZE)?;
+    if total > buf.len() {
+        return None;
+    }
+    let ck_stored = u32::from_le_bytes(buf[ck_off..total].try_into().ok()?);
+    if ck_stored != checksum(&buf[..ck_off]) {
+        return None;
+    }
+    Some(&buf[RX_HEADER..RX_HEADER + data_len])
+}
+
 /// Parse a response frame (handles both 0x5A-direct and 0xF0-wrapped).
 pub fn parse_frame(buf: &[u8]) -> Option<PetaicFrame<'_>> {
     if buf.len() < INNER_HEADER + CHECKSUM_SIZE {
@@ -242,5 +265,26 @@ mod tests {
             &mut out,
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_rx_response_verifies_header_length_and_checksum() {
+        let ack = [
+            0x5a, 0x27, 0x06, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00, 0x00, 0xcd, 0xfe,
+            0xff, 0xff,
+        ];
+        assert_eq!(parse_rx_response(&ack, 0x27, 0x06), Some(&[0xaa][..]));
+        assert_eq!(parse_rx_response(&ack, 0x28, 0x06), None);
+        assert_eq!(parse_rx_response(&ack, 0x27, 0x04), None);
+
+        let mut bad_ck = ack;
+        bad_ck[12] ^= 0x01;
+        assert_eq!(parse_rx_response(&bad_ck, 0x27, 0x06), None);
+
+        let mut bad_data = ack;
+        bad_data[7] ^= 0x01;
+        assert_eq!(parse_rx_response(&bad_data, 0x27, 0x06), None);
+
+        assert_eq!(parse_rx_response(&ack[..15], 0x27, 0x06), None);
     }
 }
