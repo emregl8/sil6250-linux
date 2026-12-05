@@ -162,11 +162,9 @@ static void pm_gpio_log_reset(struct pm_gpio_log *log)
 
 static int pm_arm_irq(struct sil6250 *s, struct pm_test_irq *irq_state)
 {
-	if (READ_ONCE(s->irq_masked)) {
-		WRITE_ONCE(s->irq_masked, false);
+	if (atomic_xchg(&s->irq_masked, 0) == 1)
 		enable_irq(s->irq);
-	}
-	if (READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 0)
+	if (atomic_read(&s->irq_masked) != 0 || atomic_read(&irq_state->masked) != 0)
 		return -EPROTO;
 	return 0;
 }
@@ -187,7 +185,7 @@ static int pm_test_suspend_resume(struct platform_device *pdev,
 	ret = sil6250_pm_suspend(&pdev->dev);
 	if (ret)
 		return ret;
-	if (!READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 1 ||
+	if (atomic_read(&s->irq_masked) != 1 || atomic_read(&irq_state->masked) != 1 ||
 	    atomic_read(&log->write_low) != 1 || atomic_read(&log->read_low) != 1 ||
 	    atomic_read(&log->high_calls) != 0)
 		return -EPROTO;
@@ -201,7 +199,7 @@ static int pm_test_suspend_resume(struct platform_device *pdev,
 	ret = sil6250_pm_resume(&pdev->dev);
 	if (ret)
 		return ret;
-	if (!READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 1 ||
+	if (atomic_read(&s->irq_masked) != 1 || atomic_read(&irq_state->masked) != 1 ||
 	    atomic_read(&log->write_low) != 1 || atomic_read(&log->read_low) != 1 ||
 	    atomic_read(&log->high_calls) != 0)
 		return -EPROTO;
@@ -247,7 +245,7 @@ static int pm_test_release_quiesce(struct sil6250 *s,
 
 	/* First close (2 -> 1) must NOT mask the active IRQ or touch GPIOs. */
 	sil6250_release(NULL, &files[0]);
-	if (READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 0 ||
+	if (atomic_read(&s->irq_masked) != 0 || atomic_read(&irq_state->masked) != 0 ||
 	    atomic_read(&log->write_low) != 0 || atomic_read(&log->read_low) != 0) {
 		sil6250_release(NULL, &files[1]);
 		kfree(files);
@@ -257,7 +255,7 @@ static int pm_test_release_quiesce(struct sil6250 *s,
 	/* Last close (1 -> 0) MUST mask the IRQ and drive both strobes low. */
 	sil6250_release(NULL, &files[1]);
 	kfree(files);
-	if (!READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 1 ||
+	if (atomic_read(&s->irq_masked) != 1 || atomic_read(&irq_state->masked) != 1 ||
 	    atomic_read(&log->write_low) != 1 || atomic_read(&log->read_low) != 1 ||
 	    atomic_read(&log->high_calls) != 0 || atomic_read(&s->users) != 0 ||
 	    s->open_count != 0)
@@ -316,7 +314,7 @@ static int pm_test_concurrent_close(struct sil6250 *s,
 	if (ret)
 		return ret;
 
-	if (!READ_ONCE(s->irq_masked) || atomic_read(&irq_state->masked) != 1 ||
+	if (atomic_read(&s->irq_masked) != 1 || atomic_read(&irq_state->masked) != 1 ||
 	    atomic_read(&log->write_low) != 1 || atomic_read(&log->read_low) != 1 ||
 	    atomic_read(&s->users) != 0 || s->open_count != 0)
 		return -EPROTO;
@@ -345,9 +343,9 @@ static int pm_test_interruptible_wait(struct sil6250 *s,
 		return PTR_ERR(w.task);
 
 	deadline = jiffies + msecs_to_jiffies(1000);
-	while (READ_ONCE(s->irq_masked) && time_before(jiffies, deadline))
+	while (atomic_read(&s->irq_masked) != 0 && time_before(jiffies, deadline))
 		usleep_range(500, 1000);
-	if (READ_ONCE(s->irq_masked)) {
+	if (atomic_read(&s->irq_masked) != 0) {
 		ret = -ETIMEDOUT;
 		goto out;
 	}
@@ -358,7 +356,7 @@ static int pm_test_interruptible_wait(struct sil6250 *s,
 		ret = -ETIMEDOUT;
 		goto out;
 	}
-	if (w.rc != -ERESTARTSYS || !READ_ONCE(s->irq_masked) ||
+	if (w.rc != -ERESTARTSYS || atomic_read(&s->irq_masked) != 1 ||
 	    atomic_read(&irq_state->masked) != 1)
 		ret = -EPROTO;
 
@@ -368,6 +366,84 @@ out:
 		wait_for_completion_timeout(&w.done, msecs_to_jiffies(2000));
 	}
 	kthread_stop(w.task);
+	return ret;
+}
+
+static int pm_test_irq_race_depth(struct platform_device *pdev,
+				  struct sil6250 *s,
+				  struct pm_test_irq *irq_state)
+{
+	int i, ret;
+
+	/*
+	 * Race IRQ firing against sil6250_pm_suspend(): if double disable_irq
+	 * ever occurred, irq depth would become 2 and the subsequent wait_irq
+	 * would time out instead of receiving the next raised interrupt.
+	 */
+	for (i = 0; i < 32; i++) {
+		ret = pm_arm_irq(s, irq_state);
+		if (ret)
+			return ret;
+		pm_irq_raise(irq_state);
+		ret = sil6250_pm_suspend(&pdev->dev);
+		if (ret)
+			return ret;
+		if (atomic_read(&s->irq_masked) != 1 ||
+		    atomic_read(&irq_state->masked) != 1)
+			return -EPROTO;
+		atomic_set(&irq_state->pending, 0);
+		/* Prove IRQ depth stayed balanced at 1: raise and wait_irq must succeed. */
+		pm_irq_raise(irq_state);
+		if (sil6250_wait_irq(s, 500) != 0)
+			return -EPROTO;
+		if (atomic_read(&s->irq_masked) != 1 ||
+		    atomic_read(&irq_state->masked) != 1)
+			return -EPROTO;
+	}
+	return 0;
+}
+
+static void pm_vma_set_flags(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_init(vma, flags);
+#else
+	vma->vm_flags = flags;
+#endif
+}
+
+static int pm_test_mmap_hardening(struct sil6250 *s)
+{
+	struct file *file;
+	struct vm_area_struct *vma;
+	int ret = 0;
+
+	file = kzalloc(sizeof(*file), GFP_KERNEL);
+	vma = kzalloc(sizeof(*vma), GFP_KERNEL);
+	if (!file || !vma) {
+		kfree(vma);
+		kfree(file);
+		return -ENOMEM;
+	}
+	file->private_data = s;
+
+	/* Private (non-shared) MMIO mapping must be rejected with -EINVAL. */
+	pm_vma_set_flags(vma, VM_READ | VM_WRITE);
+	if (sil6250_mmap(file, vma) != -EINVAL) {
+		ret = -EPROTO;
+		goto out;
+	}
+
+	/* Executable MMIO mapping must be rejected with -EPERM. */
+	pm_vma_set_flags(vma, VM_SHARED | VM_READ | VM_WRITE | VM_EXEC);
+	if (sil6250_mmap(file, vma) != -EPERM) {
+		ret = -EPROTO;
+		goto out;
+	}
+
+out:
+	kfree(vma);
+	kfree(file);
 	return ret;
 }
 
@@ -394,10 +470,11 @@ static int __init pm_test_init(void)
 	s->gpio_read_done = PM_FAKE_READ_DONE;
 	init_completion(&s->rx_irq);
 	mutex_init(&s->irq_lock);
+	mutex_init(&s->gpio_lock);
 	atomic_set(&s->users, 0);
 	init_waitqueue_head(&s->users_wait);
 	mutex_init(&s->lifecycle_lock);
-	s->irq_masked = true;
+	atomic_set(&s->irq_masked, 1);
 	platform_set_drvdata(pdev, s);
 
 	atomic_set(&irq_state.masked, 1);
@@ -446,8 +523,18 @@ static int __init pm_test_init(void)
 			goto out;
 		}
 	}
+	ret = pm_test_irq_race_depth(pdev, s, &irq_state);
+	if (ret) {
+		pr_err("sil6250_pm_test: irq_race_depth failed: %d\n", ret);
+		goto out;
+	}
+	ret = pm_test_mmap_hardening(s);
+	if (ret) {
+		pr_err("sil6250_pm_test: mmap_hardening failed: %d\n", ret);
+		goto out;
+	}
 
-	pr_info("sil6250_pm_test: passed suspend, release, concurrent close, and signal wait checks\n");
+	pr_info("sil6250_pm_test: passed suspend, release, concurrent close, signal wait, irq depth, and mmap checks\n");
 
 out:
 	WRITE_ONCE(active_gpio_log, NULL);

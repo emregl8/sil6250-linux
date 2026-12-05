@@ -55,8 +55,9 @@ struct sil6250 {
 	/* RX-ready GpioInt is level-high: masked after each fire, re-armed by
 	 * SIL6250_WAIT_IRQ before the next wait (see sil6250_wait_irq). */
 	struct completion rx_irq;
-	bool irq_masked;
+	atomic_t irq_masked;
 	struct mutex irq_lock;
+	struct mutex gpio_lock;
 	atomic_t users;
 	wait_queue_head_t users_wait;
 	struct mutex lifecycle_lock;
@@ -129,7 +130,13 @@ static int sil6250_add_gpio_mapping(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "_CRS: strobe GPIO polarities differ\n");
 		return -EINVAL;
 	}
-	active_low = st.io_pol[0] ? true : false;
+	if (st.io_pol[0] != ACPI_ACTIVE_HIGH &&
+	    st.io_pol[0] != ACPI_ACTIVE_LOW) {
+		dev_warn(&pdev->dev, "_CRS: unsupported strobe GPIO polarity %u\n",
+			 st.io_pol[0]);
+		return -EINVAL;
+	}
+	active_low = st.io_pol[0] == ACPI_ACTIVE_LOW;
 
 	params = devm_kcalloc(&pdev->dev, 3, sizeof(*params), GFP_KERNEL);
 	map = devm_kcalloc(&pdev->dev, 4, sizeof(*map), GFP_KERNEL);
@@ -206,19 +213,39 @@ static int sil6250_init_gpios(struct platform_device *pdev, struct sil6250 *s)
 	return 0;
 }
 
-/* ---- IRQ ------------------------------------------------------------------ */
+/* ---- IRQ & GPIO helpers --------------------------------------------------- */
+
+static void sil6250_quiesce_gpios(struct sil6250 *s)
+{
+	mutex_lock(&s->gpio_lock);
+	if (s->gpio_write_done)
+		gpiod_set_value_cansleep(s->gpio_write_done, 0);
+	if (s->gpio_read_done)
+		gpiod_set_value_cansleep(s->gpio_read_done, 0);
+	mutex_unlock(&s->gpio_lock);
+}
+
+static void sil6250_mask_irq(struct sil6250 *s)
+{
+	if (s->irq <= 0)
+		return;
+	if (atomic_xchg(&s->irq_masked, 1) == 0)
+		disable_irq(s->irq);
+	else
+		synchronize_irq(s->irq);
+}
 
 static irqreturn_t sil6250_irq_thread(int irq, void *data)
 {
 	struct sil6250 *s = data;
 
 	/*
-	 * Level-high line: mask it now so it does not re-fire while userspace
-	 * processes the staged packet. SIL6250_WAIT_IRQ re-arms (enable_irq)
-	 * before the next wait.
+	 * Level-high line: mask it atomically so it cannot double-disable
+	 * against sil6250_mask_irq() or re-fire while userspace reads the
+	 * staged packet. SIL6250_WAIT_IRQ re-arms (enable_irq) next time.
 	 */
-	disable_irq_nosync(s->irq);
-	WRITE_ONCE(s->irq_masked, true);
+	if (atomic_xchg(&s->irq_masked, 1) == 0)
+		disable_irq_nosync(s->irq);
 	complete(&s->rx_irq);
 	return IRQ_HANDLED;
 }
@@ -238,6 +265,7 @@ static long sil6250_wait_irq(struct sil6250 *s, u32 timeout_ms)
 	rc = mutex_lock_interruptible(&s->irq_lock);
 	if (rc)
 		return rc;
+	sil6250_mask_irq(s);
 	mutex_lock(&s->lifecycle_lock);
 	reinit_completion(&s->rx_irq);
 	if (READ_ONCE(s->removing)) {
@@ -249,16 +277,12 @@ static long sil6250_wait_irq(struct sil6250 *s, u32 timeout_ms)
 
 	/* Re-arm the level line. If the EC already staged a packet the line is
 	 * high and the IRQ fires immediately; otherwise we wait for assertion. */
-	if (READ_ONCE(s->irq_masked)) {
-		WRITE_ONCE(s->irq_masked, false);
+	if (atomic_xchg(&s->irq_masked, 0) == 1)
 		enable_irq(s->irq);
-	}
 	jl = wait_for_completion_interruptible_timeout(&s->rx_irq,
 						       msecs_to_jiffies(timeout_ms));
-	if (jl == -ERESTARTSYS && !READ_ONCE(s->irq_masked)) {
-		disable_irq(s->irq);
-		WRITE_ONCE(s->irq_masked, true);
-	}
+	if (jl <= 0)
+		sil6250_mask_irq(s);
 	mutex_unlock(&s->irq_lock);
 
 	if (READ_ONCE(s->removing))
@@ -305,14 +329,8 @@ static int sil6250_release(struct inode *inode, struct file *file)
 		mutex_lock(&s->irq_lock);
 		mutex_lock(&s->lifecycle_lock);
 		if (s->open_count == 0 && !s->removing) {
-			if (s->irq > 0 && !READ_ONCE(s->irq_masked)) {
-				disable_irq(s->irq);
-				WRITE_ONCE(s->irq_masked, true);
-			}
-			if (s->gpio_write_done)
-				gpiod_set_value_cansleep(s->gpio_write_done, 0);
-			if (s->gpio_read_done)
-				gpiod_set_value_cansleep(s->gpio_read_done, 0);
+			sil6250_mask_irq(s);
+			sil6250_quiesce_gpios(s);
 		}
 		mutex_unlock(&s->lifecycle_lock);
 		mutex_unlock(&s->irq_lock);
@@ -340,6 +358,8 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 		if (copy_from_user(&g, uarg, sizeof(g)))
 			return -EFAULT;
+		if (g.value > 1)
+			return -EINVAL;
 		switch (g.line) {
 		case SIL6250_LINE_WRITE_DONE:
 			d = s->gpio_write_done;
@@ -350,7 +370,15 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		default:
 			return -EINVAL;
 		}
-		gpiod_set_value_cansleep(d, g.value ? 1 : 0);
+		if (!d)
+			return -ENODEV;
+		mutex_lock(&s->gpio_lock);
+		if (READ_ONCE(s->removing)) {
+			mutex_unlock(&s->gpio_lock);
+			return -ENODEV;
+		}
+		gpiod_set_value_cansleep(d, g.value);
+		mutex_unlock(&s->gpio_lock);
 		return 0;
 	}
 	case SIL6250_WAIT_IRQ: {
@@ -380,8 +408,17 @@ static int sil6250_mmap(struct file *file, struct vm_area_struct *vma)
 
 	if (READ_ONCE(s->removing))
 		return -ENODEV;
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	if (vma->vm_flags & VM_EXEC)
+		return -EPERM;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_clear(vma, VM_MAYEXEC);
+#else
+	vma->vm_flags &= ~VM_MAYEXEC;
+#endif
 
-	/* MMIO window: non-cached, and only the window itself is mappable. */
+	/* MMIO window: non-cached, non-executable, and strictly device-scoped. */
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	return vm_iomap_memory(vma, s->window_phys, s->window_size);
 }
@@ -415,10 +452,11 @@ static int sil6250_probe(struct platform_device *pdev)
 	s->dev = &pdev->dev;
 	init_completion(&s->rx_irq);
 	mutex_init(&s->irq_lock);
+	mutex_init(&s->gpio_lock);
 	atomic_set(&s->users, 0);
 	init_waitqueue_head(&s->users_wait);
 	mutex_init(&s->lifecycle_lock);
-	s->irq_masked = true;
+	atomic_set(&s->irq_masked, 1);
 	platform_set_drvdata(pdev, s);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -483,12 +521,8 @@ static void sil6250_remove(struct platform_device *pdev)
 	complete_all(&s->rx_irq);
 	mutex_unlock(&s->lifecycle_lock);
 	mutex_lock(&s->irq_lock);
-	if (s->irq > 0 && !READ_ONCE(s->irq_masked)) {
-		disable_irq(s->irq);
-		s->irq_masked = true;
-	}
+	sil6250_mask_irq(s);
 	mutex_unlock(&s->irq_lock);
-	synchronize_irq(s->irq);
 	wait_event(s->users_wait, atomic_read(&s->users) == 0);
 	mutex_lock(&s->lifecycle_lock);
 	mutex_unlock(&s->lifecycle_lock);
@@ -500,14 +534,8 @@ static int sil6250_pm_suspend(struct device *dev)
 
 	mutex_lock(&s->irq_lock);
 	if (!READ_ONCE(s->removing)) {
-		if (s->irq > 0 && !READ_ONCE(s->irq_masked)) {
-			disable_irq(s->irq);
-			WRITE_ONCE(s->irq_masked, true);
-		}
-		if (s->gpio_write_done)
-			gpiod_set_value_cansleep(s->gpio_write_done, 0);
-		if (s->gpio_read_done)
-			gpiod_set_value_cansleep(s->gpio_read_done, 0);
+		sil6250_mask_irq(s);
+		sil6250_quiesce_gpios(s);
 	}
 	mutex_unlock(&s->irq_lock);
 	return 0;
@@ -520,10 +548,7 @@ static int sil6250_pm_resume(struct device *dev)
 	mutex_lock(&s->irq_lock);
 	if (!READ_ONCE(s->removing)) {
 		/* Match probe / Windows SPBDevicePrepareHardware quiescent bring-up. */
-		if (s->gpio_write_done)
-			gpiod_set_value_cansleep(s->gpio_write_done, 0);
-		if (s->gpio_read_done)
-			gpiod_set_value_cansleep(s->gpio_read_done, 0);
+		sil6250_quiesce_gpios(s);
 		msleep(5);
 	}
 	mutex_unlock(&s->irq_lock);

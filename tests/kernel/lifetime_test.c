@@ -141,9 +141,11 @@ static int lifetime_run_case(bool remove_first, int count)
 	}
 	init_completion(&s->rx_irq);
 	mutex_init(&s->irq_lock);
+	mutex_init(&s->gpio_lock);
 	mutex_init(&s->lifecycle_lock);
 	init_waitqueue_head(&s->users_wait);
 	atomic_set(&s->users, count);
+	atomic_set(&s->irq_masked, 1);
 	platform_set_drvdata(pdev, s);
 	init_completion(&test.last_decrement);
 	init_completion(&test.allow_close);

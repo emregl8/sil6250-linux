@@ -60,19 +60,17 @@ mutations = {
     ),
     'pm-mutation': (
         '\tif (!READ_ONCE(s->removing)) {\n'
-        '\t\tif (s->irq > 0 && !READ_ONCE(s->irq_masked)) {\n'
-        '\t\t\tdisable_irq(s->irq);\n'
-        '\t\t\tWRITE_ONCE(s->irq_masked, true);\n'
-        '\t\t}',
-        '\tif (!READ_ONCE(s->removing)) {',
+        '\t\tsil6250_mask_irq(s);\n'
+        '\t\tsil6250_quiesce_gpios(s);',
+        '\tif (!READ_ONCE(s->removing)) {\n'
+        '\t\tsil6250_quiesce_gpios(s);',
     ),
     'release-mutation': (
         '\t\tif (s->open_count == 0 && !s->removing) {\n'
-        '\t\t\tif (s->irq > 0 && !READ_ONCE(s->irq_masked)) {\n'
-        '\t\t\t\tdisable_irq(s->irq);\n'
-        '\t\t\t\tWRITE_ONCE(s->irq_masked, true);\n'
-        '\t\t\t}',
-        '\t\tif (s->open_count == 0 && !s->removing) {',
+        '\t\t\tsil6250_mask_irq(s);\n'
+        '\t\t\tsil6250_quiesce_gpios(s);',
+        '\t\tif (s->open_count == 0 && !s->removing) {\n'
+        '\t\t\tsil6250_quiesce_gpios(s);',
     ),
 }
 for name, (old, new) in mutations.items():
