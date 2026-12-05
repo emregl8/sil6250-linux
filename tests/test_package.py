@@ -96,14 +96,32 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(len(paths), 1)
             self.assertEqual(paths[0].read_bytes(), (self.lib / name).read_bytes())
         dropin = unpacked / 'usr/lib/systemd/system/fprintd.service.d/60-sil6250.conf'
-        self.assertIn('LimitCORE=0', dropin.read_text())
-        self.assertIn('CoredumpFilter=0x0', dropin.read_text())
+        dropin_text = dropin.read_text()
+        for line in [
+            'DevicePolicy=closed',
+            'DeviceAllow=/dev/sil6250 rw',
+            'CapabilityBoundingSet=',
+            'AmbientCapabilities=',
+            'ProtectProc=invisible',
+            'ProcSubset=pid',
+            'ProtectHostname=yes',
+            'RestrictNamespaces=yes',
+            'RestrictSUIDSGID=yes',
+            'LockPersonality=yes',
+            'SystemCallArchitectures=native',
+            'IPAddressDeny=any',
+            'UMask=0077',
+            'LimitCORE=0',
+            'CoredumpFilter=0x0',
+        ]:
+            self.assertIn(line, dropin_text)
         self.assertEqual(list(self.output.glob('.sil6250-package-*')), [])
 
     def test_invalid_runtime_is_rejected_without_archive(self):
         for name in LIBRARIES:
             for defect in ['soname', 'runpath', 'rpath', 'asan', 'sanitizer-symbol', 'non-elf',
-                           'elf32', 'machine', 'byte-order', 'executable', 'pie', 'truncated']:
+                           'elf32', 'machine', 'byte-order', 'executable', 'pie', 'truncated',
+                           'partial-relro', 'no-relro', 'execstack']:
                 with self.subTest(name=name, defect=defect):
                     self.output = self.root / f'packages-{name}-{defect}'
                     build_library(self.lib, name, defect)

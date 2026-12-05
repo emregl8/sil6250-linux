@@ -71,9 +71,26 @@ def main():
         (libraries / 'libfprint-2.so.2').symlink_to('libfprint-2.so.2.0.0')
         dropin = stage / 'usr/lib/systemd/system/fprintd.service.d/60-sil6250.conf'
         dropin.parent.mkdir(parents=True)
-        dropin.write_text('[Service]\nEnvironment=LD_LIBRARY_PATH=/' + str(library_path) +
-                          '\nEnvironment=SIL6250_PSK_MODE=provision\nDeviceAllow=/dev/sil6250 rw\nUMask=0077\n'
-                          'LimitCORE=0\nCoredumpFilter=0x0\n')
+        dropin.write_text(
+            '[Service]\n'
+            'Environment=LD_LIBRARY_PATH=/' + str(library_path) + '\n'
+            'Environment=SIL6250_PSK_MODE=provision\n'
+            'DevicePolicy=closed\n'
+            'DeviceAllow=/dev/sil6250 rw\n'
+            'CapabilityBoundingSet=\n'
+            'AmbientCapabilities=\n'
+            'ProtectProc=invisible\n'
+            'ProcSubset=pid\n'
+            'ProtectHostname=yes\n'
+            'RestrictNamespaces=yes\n'
+            'RestrictSUIDSGID=yes\n'
+            'LockPersonality=yes\n'
+            'SystemCallArchitectures=native\n'
+            'IPAddressDeny=any\n'
+            'UMask=0077\n'
+            'LimitCORE=0\n'
+            'CoredumpFilter=0x0\n'
+        )
         docs = stage / 'usr/share/doc' / package
         docs.mkdir(parents=True)
         shutil.copyfile(repo / 'LICENSE', docs / 'LICENSE')

@@ -65,20 +65,36 @@ class InstallerTests(unittest.TestCase):
                              (self.built / "prefix/lib" / name).read_bytes())
         override = self.stage / "etc/systemd/system/fprintd.service.d/60-sil6250.conf"
         self.assertEqual(override.stat().st_mode & 0o777, 0o644)
-        self.assertIn("LD_LIBRARY_PATH=/usr/local/lib/sil6250", override.read_text())
-        self.assertIn("Environment=SIL6250_PSK_MODE=provision", override.read_text())
-        self.assertIn("DeviceAllow=/dev/sil6250 rw", override.read_text())
-        self.assertIn("UMask=0077", override.read_text())
-        self.assertIn("LimitCORE=0", override.read_text())
-        self.assertIn("CoredumpFilter=0x0", override.read_text())
-        self.assertNotIn("ExecStart", override.read_text())
+        text = override.read_text()
+        for line in [
+            "LD_LIBRARY_PATH=/usr/local/lib/sil6250",
+            "Environment=SIL6250_PSK_MODE=provision",
+            "DevicePolicy=closed",
+            "DeviceAllow=/dev/sil6250 rw",
+            "CapabilityBoundingSet=",
+            "AmbientCapabilities=",
+            "ProtectProc=invisible",
+            "ProcSubset=pid",
+            "ProtectHostname=yes",
+            "RestrictNamespaces=yes",
+            "RestrictSUIDSGID=yes",
+            "LockPersonality=yes",
+            "SystemCallArchitectures=native",
+            "IPAddressDeny=any",
+            "UMask=0077",
+            "LimitCORE=0",
+            "CoredumpFilter=0x0",
+        ]:
+            self.assertIn(line, text)
+        self.assertNotIn("ExecStart", text)
         self.assert_no_system_commands()
 
     def test_invalid_runtime_is_rejected_without_partial_stage(self):
         self.make_libraries()
         for name in LIBRARIES:
             for defect in ['soname', 'runpath', 'rpath', 'asan', 'sanitizer-symbol', 'non-elf',
-                           'elf32', 'machine', 'byte-order', 'executable', 'pie', 'truncated']:
+                           'elf32', 'machine', 'byte-order', 'executable', 'pie', 'truncated',
+                           'partial-relro', 'no-relro', 'execstack']:
                 with self.subTest(name=name, defect=defect):
                     self.stage = self.root / f'stage-{name}-{defect}'
                     build_library(self.built / "prefix/lib", name, defect)
