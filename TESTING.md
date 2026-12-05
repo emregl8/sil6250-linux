@@ -73,14 +73,18 @@ Secure Boot enrollment, or reliability on another physical sensor.
 ## Kernel runtime regressions
 
 The kernel runtime CI job boots a packaged kernel under QEMU using a small
-BusyBox initramfs. It loads both regression modules only inside that guest.
+BusyBox initramfs. It loads all three regression modules only inside that guest.
 The IRQ test requires a copy without `IRQF_NO_AUTOEN` to fail with `EPROTO`.
 The lifetime test includes the production kernel source and schedules the
 last file close against device removal in both orders, with one and four open
 files. It requires separate copies without either half of the close/removal
-synchronization to fail with `EPROTO`. To run the same checks locally as a
-regular user, install QEMU, static BusyBox, fakeroot, cpio, Python 3 and
-matching kernel headers:
+synchronization to fail with `EPROTO`.
+The PM test exercises suspend/resume IRQ masking and GPIO quiescing, last-close
+versus non-last-close quiescing, concurrent multi-handle closes, and signal
+interruption of `SIL6250_WAIT_IRQ`. It requires separate copies without IRQ
+masking in suspend or last close to fail with `EPROTO`. To run the same checks
+locally as a regular user, install QEMU, static BusyBox, fakeroot, cpio, Python 3
+and matching kernel headers:
 
 ```sh
 bash tests/ci/irq-vm.sh /path/to/vmlinuz /path/to/configured/kernel/headers
@@ -89,14 +93,15 @@ bash tests/ci/irq-vm.sh /path/to/vmlinuz /path/to/configured/kernel/headers
 This uses CPU emulation without requiring KVM, network access, a guest disk,
 or privileged host module loading. Logs are saved under `build/kernel-runtime`.
 
-The kernel build helper also compiles both regression modules. To execute
-either one, use a disposable VM with headers matching its running kernel and
+The kernel build helper also compiles all three regression modules. To execute
+any of them, use a disposable VM with headers matching its running kernel and
 no SIL6250 device attached:
 
 ```sh
 make -C tests/kernel
 sudo bash tests/kernel/run.sh "$PWD/tests/kernel/irq_startup_test.ko"
 sudo bash tests/kernel/run.sh "$PWD/tests/kernel/lifetime_test.ko"
+sudo bash tests/kernel/run.sh "$PWD/tests/kernel/pm_test.ko"
 ```
 
 The IRQ test reproduces the original double-disable startup race, then exercises
@@ -138,8 +143,9 @@ test environment.
 
 ## Temporary memory
 
-Rust uses `zeroize` for owned PSK plans, callback keys, transmit buffers,
-decrypted capture buffers and parsed features. The native worker clears its
+Rust uses `zeroize` for owned PSK plans, callback keys, mailbox transmit and
+receive buffers, decrypted capture buffers, intermediate image buffers and
+parsed features. The native worker clears its
 temporary image and feature arrays on normal, cancellation and error exits.
 Enrollment arrays reserve their maximum size to avoid leaving copies behind
 during growth. Staged service overrides set `LimitCORE=0` and

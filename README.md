@@ -106,6 +106,10 @@ and restart standard fprintd only when ready to test authentication.
 The override selects these libraries for fprintd only and allows access to
 `/dev/sil6250`. It preserves the vendor's authorization and service settings.
 Other applications continue to use the distribution's installed libfprint.
+For desktop lock screens such as GDM that wait indefinitely for either a
+fingerprint or a password, configure `pam_fprintd.so timeout=-1` in
+`/etc/pam.d/gdm-fingerprint` so the default 30-second PAM timeout does not
+disable fingerprint auth while the lock screen sits idle.
 The override also applies an owner-only creation mask and restricts core-dump
 memory. Selected owned temporary key and capture buffers are cleared when released;
 this does not guarantee removal of compiler-generated copies, third-party
