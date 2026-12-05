@@ -144,25 +144,48 @@ pub fn key_id_from_response(rx: &[u8]) -> Option<&[u8]> {
     Some(&rx[RX_OFF..RX_OFF + KEY_ID_LEN])
 }
 
+/// Constant-time equality check for PSK identities and key IDs.
+pub fn identity_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    openssl::memcmp::eq(a, b)
+}
+
 /// Compare the identity OpenSSL hands the PSK callback against the expected
 /// one. OpenSSL treats the identity as a C string, so one containing a zero
 /// byte arrives cut short; only the surviving prefix can be compared there.
 pub fn cstr_identity_matches(seen: &[u8], expected: &[u8; IDENTITY_LEN]) -> bool {
     let n = expected.iter().position(|&b| b == 0).unwrap_or(IDENTITY_LEN);
-    seen == &expected[..n]
+    identity_eq(seen, &expected[..n])
 }
 
 /// Pull the PSK identity out of the sensor's side of a TLS 1.2 handshake
 /// (`stream` = the concatenated sensor→host bytes): the ClientKeyExchange
 /// body, untouched by the C-string truncation of the PSK callback.
 pub fn client_psk_identity(stream: &[u8]) -> Option<Vec<u8>> {
+    const MAX_TLS_RECORD_LEN: usize = 16384;
+    const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+
     // Reassemble the plaintext handshake messages (everything before CCS).
-    let mut hs = Vec::new();
+    let mut hs = Zeroizing::new(Vec::new());
     let mut p = stream;
     while p.len() >= 5 {
-        let len = ((p[3] as usize) << 8) | p[4] as usize;
-        if p[0] != 0x16 || p.len() < 5 + len {
+        if p[0] != 0x16 {
             break;
+        }
+        let len = ((p[3] as usize) << 8) | p[4] as usize;
+        if p[1] != 0x03 || len == 0 || len > MAX_TLS_RECORD_LEN {
+            return None;
+        }
+        if p.len() < 5 + len {
+            break;
+        }
+        if hs.len().checked_add(len).is_none_or(|n| n > MAX_HANDSHAKE_BYTES) {
+            return None;
         }
         hs.extend_from_slice(&p[5..5 + len]);
         p = &p[5 + len..];
@@ -180,7 +203,10 @@ pub fn client_psk_identity(stream: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             let id_len = ((body[0] as usize) << 8) | body[1] as usize;
-            return body.get(2..2 + id_len).map(|id| id.to_vec());
+            if body.len() != 2 + id_len {
+                return None;
+            }
+            return Some(body[2..].to_vec());
         }
         m = &m[4 + len..];
     }
@@ -345,5 +371,38 @@ mod tests {
         let cut = record(0x16, &cke);
         assert_eq!(client_psk_identity(&cut[..cut.len() - 1]), None);
         assert_eq!(client_psk_identity(&[]), None);
+
+        // Trailing bytes inside ClientKeyExchange are rejected.
+        let mut cke_trailing = vec![0x10, 0x00, 0x00, 0x23, 0x00, 0x20];
+        cke_trailing.extend_from_slice(&id);
+        cke_trailing.push(0xaa);
+        assert_eq!(client_psk_identity(&record(0x16, &cke_trailing)), None);
+
+        // Invalid TLS major version or empty/oversized records are rejected.
+        let mut bad_ver = record(0x16, &cke);
+        bad_ver[1] = 0x02;
+        assert_eq!(client_psk_identity(&bad_ver), None);
+        assert_eq!(client_psk_identity(&[0x16, 0x03, 0x03, 0x00, 0x00]), None);
+        let mut oversized = vec![0x16, 0x03, 0x03, 0x40, 0x01];
+        oversized.resize(5 + 16385, 0);
+        assert_eq!(client_psk_identity(&oversized), None);
+
+        // Reassembled handshake exceeding 64 KiB cap is rejected.
+        let mut huge = Vec::new();
+        for _ in 0..5 {
+            huge.extend(record(0x16, &vec![0u8; 16384]));
+        }
+        assert_eq!(client_psk_identity(&huge), None);
+    }
+
+    #[test]
+    fn identity_eq_checks_exact_bytes() {
+        let id = identity(&WINDOWS_KEY);
+        assert!(identity_eq(&[], &[]));
+        assert!(identity_eq(&id, &id));
+        let mut diff = id;
+        diff[31] ^= 1;
+        assert!(!identity_eq(&id, &diff));
+        assert!(!identity_eq(&id[..31], &id));
     }
 }

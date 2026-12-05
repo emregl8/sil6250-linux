@@ -111,12 +111,13 @@ pub fn build_frame(
     outer_type: u8,
     out: &mut [u8],
 ) -> Result<usize, ()> {
+    let out_len = u32::try_from(out_length).map_err(|_| ())?;
     build_frame_ex(
         cmd,
         dir,
         access_width,
         payload,
-        out_length as u32,
+        out_len,
         PETAIT_STD_PAYLOAD_REGION,
         seq,
         outer_type,
@@ -223,5 +224,23 @@ mod tests {
             }
             let _ = parse_frame(&input);
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn build_frame_rejects_out_length_overflow() {
+        let mut out = [0u8; 128];
+        let overflow = (u32::MAX as usize) + 1;
+        assert!(build_frame(
+            PETAIT_CMD_INIT,
+            PETAIT_DIR_OUT,
+            PETAIT_ACCESS_WIDTH_32BIT,
+            &[],
+            overflow,
+            1,
+            PETAIT_OUTER_TYPE_STD,
+            &mut out,
+        )
+        .is_err());
     }
 }

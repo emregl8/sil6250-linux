@@ -96,6 +96,9 @@ impl Features {
         if bytes[4] != 1 {
             return None;
         }
+        if bytes[5..8] != [0, 0, 0] {
+            return None;
+        }
         let n = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
         if n > MAX_KPTS {
             return None;
@@ -117,7 +120,7 @@ impl Features {
             off += 4;
             let resp = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
             off += 4;
-            let mut desc = [0.0f32; DESC_DIM];
+            let mut desc = Zeroizing::new([0.0f32; DESC_DIM]);
             for i in 0..DESC_DIM {
                 desc[i] = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
                 off += 4;
@@ -142,7 +145,7 @@ impl Features {
                 scale,
                 ori,
                 resp,
-                desc,
+                desc: *desc,
             });
         }
         Some(Features { kp: std::mem::take(&mut *kp) })
@@ -184,6 +187,17 @@ mod serialization_tests {
     }
 
     #[test]
+    fn rejects_nonzero_reserved_header_bytes() {
+        let mut bytes = Features { kp: Vec::new() }.serialize();
+        assert!(Features::deserialize(&bytes).is_some());
+        for idx in 5..8 {
+            bytes[idx] = 1;
+            assert!(Features::deserialize(&bytes).is_none());
+            bytes[idx] = 0;
+        }
+    }
+
+    #[test]
     fn wraps_extreme_finite_angles_without_looping() {
         let wrapped = ang_wrap(1e30);
         assert!((-PI..=PI).contains(&wrapped));
@@ -207,7 +221,7 @@ fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
         k[i] /= ksum;
     }
 
-    let mut tmp = [0f32; PM_N];
+    let mut tmp = Zeroizing::new([0f32; PM_N]);
     // Horizontal pass.
     for y in 0..PM_H {
         for x in 0..PM_W {
@@ -262,19 +276,28 @@ struct Candidate {
     resp: f32,
 }
 
+impl Zeroize for Candidate {
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+        self.scale.zeroize();
+        self.resp.zeroize();
+    }
+}
+
 fn detect_scale(
     img: &[f32; PM_N],
     sigma: f32,
     cand: &mut Vec<Candidate>,
     cap: usize,
 ) {
-    let mut sm = [0f32; PM_N];
-    let mut gx = [0f32; PM_N];
-    let mut gy = [0f32; PM_N];
-    let mut a = [0f32; PM_N];
-    let mut b = [0f32; PM_N];
-    let mut c = [0f32; PM_N];
-    let mut resp = [0f32; PM_N];
+    let mut sm = Zeroizing::new([0f32; PM_N]);
+    let mut gx = Zeroizing::new([0f32; PM_N]);
+    let mut gy = Zeroizing::new([0f32; PM_N]);
+    let mut a = Zeroizing::new([0f32; PM_N]);
+    let mut b = Zeroizing::new([0f32; PM_N]);
+    let mut c = Zeroizing::new([0f32; PM_N]);
+    let mut resp = Zeroizing::new([0f32; PM_N]);
 
     gaussian_blur(img, &mut sm, sigma);
     gradients(&sm, &mut gx, &mut gy);
@@ -285,9 +308,9 @@ fn detect_scale(
         c[i] = gy[i] * gy[i];
     }
 
-    let mut ta = [0f32; PM_N];
-    let mut tb = [0f32; PM_N];
-    let mut tc = [0f32; PM_N];
+    let mut ta = Zeroizing::new([0f32; PM_N]);
+    let mut tb = Zeroizing::new([0f32; PM_N]);
+    let mut tc = Zeroizing::new([0f32; PM_N]);
     gaussian_blur(&a, &mut ta, 1.5 * sigma);
     gaussian_blur(&b, &mut tb, 1.5 * sigma);
     gaussian_blur(&c, &mut tc, 1.5 * sigma);
@@ -357,7 +380,7 @@ fn spatial_nms(cand: &mut [Candidate], out: &mut [Candidate]) -> usize {
 const ORI_BINS: usize = 36;
 
 fn dominant_orientation(gx: &[f32; PM_N], gy: &[f32; PM_N], cx: f32, cy: f32, scale: f32) -> f32 {
-    let mut hist = [0f32; ORI_BINS];
+    let mut hist = Zeroizing::new([0f32; ORI_BINS]);
     let radius = (4.0 * scale + 0.5) as i32;
     let sig = 1.5 * scale;
     let expden = 2.0 * sig * sig;
@@ -386,7 +409,7 @@ fn dominant_orientation(gx: &[f32; PM_N], gy: &[f32; PM_N], cx: f32, cy: f32, sc
     }
 
     // Smooth once (circular 3-tap).
-    let mut sm = [0f32; ORI_BINS];
+    let mut sm = Zeroizing::new([0f32; ORI_BINS]);
     for i in 0..ORI_BINS {
         let l = (i + ORI_BINS - 1) % ORI_BINS;
         let r = (i + 1) % ORI_BINS;
@@ -414,7 +437,7 @@ const PS_OBINS: usize = 8;
 const PS_MAGFAC: f32 = 3.0;
 
 fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
-    let mut hist = [[[0f32; PS_OBINS]; PS_D]; PS_D];
+    let mut hist = Zeroizing::new([[[0f32; PS_OBINS]; PS_D]; PS_D]);
 
     let cell = PS_MAGFAC * kp.scale;
     let ct = kp.ori.cos();
@@ -556,17 +579,17 @@ pub fn quality(f: &Frame) -> f32 {
 /// Extract keypoints and SIFT-128 descriptors from a destriped frame.
 pub fn extract(f: &Frame) -> Features {
     const CAND_CAP: usize = MAX_KPTS * 8;
-    let mut cand = Vec::with_capacity(CAND_CAP);
+    let mut cand = Zeroizing::new(Vec::with_capacity(CAND_CAP));
     for sigma in [1.2f32, 1.6, 2.2, 3.0] {
         detect_scale(&f.px, sigma, &mut cand, CAND_CAP);
     }
 
-    let mut kept = [Candidate { x: 0.0, y: 0.0, scale: 0.0, resp: 0.0 }; MAX_KPTS];
-    let nk = spatial_nms(&mut cand, &mut kept);
+    let mut kept = Zeroizing::new([Candidate { x: 0.0, y: 0.0, scale: 0.0, resp: 0.0 }; MAX_KPTS]);
+    let nk = spatial_nms(&mut cand[..], &mut kept[..]);
 
-    let mut sm = [0f32; PM_N];
-    let mut gx = [0f32; PM_N];
-    let mut gy = [0f32; PM_N];
+    let mut sm = Zeroizing::new([0f32; PM_N]);
+    let mut gx = Zeroizing::new([0f32; PM_N]);
+    let mut gy = Zeroizing::new([0f32; PM_N]);
     gaussian_blur(&f.px, &mut sm, 1.0);
     gradients(&sm, &mut gx, &mut gy);
 
@@ -612,6 +635,31 @@ struct Corr {
     dori: f32,
 }
 
+impl Zeroize for Corr {
+    fn zeroize(&mut self) {
+        self.px.zeroize();
+        self.py.zeroize();
+        self.rx.zeroize();
+        self.ry.zeroize();
+        self.dori.zeroize();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeNn {
+    bj: usize,
+    best: f32,
+    second: f32,
+}
+
+impl Zeroize for ProbeNn {
+    fn zeroize(&mut self) {
+        self.bj.zeroize();
+        self.best.zeroize();
+        self.second.zeroize();
+    }
+}
+
 /// Geometric inlier count of `probe` vs `reference`.
 pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     if probe.kp.is_empty() || reference.kp.is_empty() {
@@ -620,9 +668,9 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     let pn = probe.kp.len();
     let rn = reference.kp.len();
 
-    let mut ref_nn = vec![0usize; rn];
-    let mut ref_best = vec![f32::MAX; rn];
-    let mut probe_nn = Vec::with_capacity(pn);
+    let mut ref_nn = Zeroizing::new(vec![0usize; rn]);
+    let mut ref_best = Zeroizing::new(vec![f32::MAX; rn]);
+    let mut probe_nn = Zeroizing::new(Vec::with_capacity(pn));
     for i in 0..pn {
         let mut best = f32::MAX;
         let mut second = f32::MAX;
@@ -641,11 +689,11 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
                 second = d;
             }
         }
-        probe_nn.push((bj, best, second));
+        probe_nn.push(ProbeNn { bj, best, second });
     }
 
-    let mut corr: Vec<Corr> = Vec::new();
-    for (i, &(bj, best, second)) in probe_nn.iter().enumerate() {
+    let mut corr: Zeroizing<Vec<Corr>> = Zeroizing::new(Vec::new());
+    for (i, &ProbeNn { bj, best, second }) in probe_nn.iter().enumerate() {
         if ref_nn[bj] != i {
             continue;
         }
@@ -665,8 +713,8 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     }
 
     // Pairwise compatibility: distance preservation + consistent rotation.
-    let mut comp = vec![vec![false; m]; m];
-    let mut deg = vec![0i32; m];
+    let mut comp = Zeroizing::new(vec![0u8; m * m]);
+    let mut deg = Zeroizing::new(vec![0i32; m]);
     for i in 0..m {
         for j in i + 1..m {
             let pdx = corr[i].px - corr[j].px;
@@ -680,8 +728,8 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
                 if (dp - dr).abs() <= tol
                     && ang_wrap(corr[i].dori - corr[j].dori).abs() <= PS_ORI_TOL
                 {
-                    comp[i][j] = true;
-                    comp[j][i] = true;
+                    comp[i * m + j] = 1;
+                    comp[j * m + i] = 1;
                     deg[i] += 1;
                     deg[j] += 1;
                 }
@@ -690,7 +738,7 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     }
 
     // Greedy max-clique from each seed node.
-    let mut clique: Vec<usize> = Vec::with_capacity(m);
+    let mut clique: Zeroizing<Vec<usize>> = Zeroizing::new(Vec::with_capacity(m));
     let mut best_inliers = 0i32;
     for s in 0..m {
         if deg[s] + 1 <= best_inliers {
@@ -703,7 +751,7 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
                 if k == s {
                     continue;
                 }
-                let fits = clique.iter().all(|&t| comp[k][t]);
+                let fits = clique.iter().all(|&t| comp[k * m + t] != 0);
                 if fits && !clique.contains(&k) {
                     clique.push(k);
                 }

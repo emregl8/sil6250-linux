@@ -7,8 +7,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-use openssl::ssl::{HandshakeError, Ssl, SslContext, SslContextBuilder, SslMethod, SslStream,
-                   SslVerifyMode, SslVersion};
+use openssl::ssl::{
+    HandshakeError, Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions,
+    SslSessionCacheMode, SslStream, SslVerifyMode, SslVersion,
+};
 
 use crate::proto::{
     checksum, PETAIT_ACCESS_WIDTH_32BIT, PETAIT_CMD_INIT, PETAIT_CMD_KEY_ID,
@@ -167,6 +169,35 @@ pub struct HandshakeAttempt {
     pub error: Option<String>,
 }
 
+impl Drop for HandshakeAttempt {
+    fn drop(&mut self) {
+        if let Some(buf) = &mut self.module_info {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.key_id_before {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.set_psk_ack {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.turn_on_tls {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.key_id_after {
+            buf.zeroize();
+        }
+        for (_, buf) in &mut self.tls {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.identity {
+            buf.zeroize();
+        }
+        if let Some(buf) = &mut self.expected_identity {
+            buf.zeroize();
+        }
+    }
+}
+
 // ---- image geometry --------------------------------------------------------
 
 pub const IMG_W: usize = 64;
@@ -226,6 +257,9 @@ impl Drop for EngineShared {
         self.rec.zeroize();
         self.last_head.zeroize();
         self.hs_leftover.zeroize();
+        for (_, buf) in &mut self.hs_trace {
+            buf.zeroize();
+        }
     }
 }
 
@@ -449,10 +483,21 @@ fn resp_len(data_len: usize) -> usize {
 
 fn read_key_id(dev: &mut PetaicDev) -> Option<Vec<u8>> {
     let tx = [0u8; 7];
-    let mut rx = [0u8; 256];
-    dev.xfer_raw(PETAIT_CMD_KEY_ID, 0x01, 0x04, 0x13, psk::KEY_ID_LEN as u32, &tx, &mut rx, 0, 0, 0)
-        .ok()
-        .map(|_| rx[..resp_len(psk::KEY_ID_LEN)].to_vec())
+    let mut rx = Zeroizing::new([0u8; 256]);
+    dev.xfer_raw(
+        PETAIT_CMD_KEY_ID,
+        0x01,
+        0x04,
+        0x13,
+        psk::KEY_ID_LEN as u32,
+        &tx,
+        &mut rx[..],
+        0,
+        0,
+        0,
+    )
+    .ok()
+    .map(|_| rx[..resp_len(psk::KEY_ID_LEN)].to_vec())
 }
 
 // Hand the sensor its PSK (cmd 0x27) and wait for the 0xaa ack.
@@ -464,20 +509,32 @@ fn send_psk(
 ) -> io::Result<()> {
     let (be32, payload) = psk::set_psk_args(blob);
     let payload = Zeroizing::new(payload);
-    let mut rx = [0u8; 64];
+    let mut rx = Zeroizing::new([0u8; 64]);
     // One try only: a missing ack is the caller's cue to fall back, not to
     // push the key again.
     dev.xfer_raw(
         PETAIT_CMD_SET_PSK, psk::SET_PSK_DIR, psk::SET_PSK_WIDTH, psk::SET_PSK_OUTER, be32,
-        &payload[..], &mut rx, 1, SET_PSK_ACK_MS, 0,
+        &payload[..], &mut rx[..], 1, SET_PSK_ACK_MS, 0,
     )?;
     // The level IRQ can fire on the previous transaction's leftover and hand
     // us that response again; give the real answer one more window.
     if rx[0] != 0x5a || rx[1] != PETAIT_CMD_SET_PSK {
-        let _ = dev.xfer_raw(0, 0, 0, 0, 0, &[], &mut rx, 1, SET_PSK_ACK_MS, PETAIC_XFER_READ_ONLY);
+        let _ = dev.xfer_raw(
+            0,
+            0,
+            0,
+            0,
+            0,
+            &[],
+            &mut rx[..],
+            1,
+            SET_PSK_ACK_MS,
+            PETAIC_XFER_READ_ONLY,
+        );
+        dev.check_control()?;
     }
     att.set_psk_ack = Some(rx[..resp_len(1)].to_vec());
-    att.set_psk_acked = psk::is_set_psk_ack(&rx);
+    att.set_psk_acked = psk::is_set_psk_ack(&rx[..]);
     if verbose {
         eprintln!(
             "[engine] cmd 0x27 response {} -> {}",
@@ -500,14 +557,16 @@ fn sc_prelude(
     att: &mut HandshakeAttempt,
 ) -> io::Result<()> {
     let tx = [0u8; 11];
-    let mut rx = [0u8; 256];
+    let mut rx = Zeroizing::new([0u8; 256]);
     if !skip_20
-        && dev.xfer_raw(PETAIT_CMD_MODULE_INFO, 0x01, 0x04, 0x13, 128, &tx[..7], &mut rx, 0, 0, 0).is_ok()
+        && dev
+            .xfer_raw(PETAIT_CMD_MODULE_INFO, 0x01, 0x04, 0x13, 128, &tx[..7], &mut rx[..], 0, 0, 0)
+            .is_ok()
     {
         att.module_info = Some(rx[..resp_len(128)].to_vec());
     }
     let reg01: &[u8] = &[0x01, 0x08, 0xff, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let _ = dev.xfer_raw(0x01, 0x00, 0x08, 0x17, 0x08, reg01, &mut rx, 0, 0, 0);
+    let _ = dev.xfer_raw(0x01, 0x00, 0x08, 0x17, 0x08, reg01, &mut rx[..], 0, 0, 0);
     att.key_id_before = read_key_id(dev);
     if verbose {
         // All zeros on a sensor that has not been keyed since power-up.
@@ -520,12 +579,13 @@ fn sc_prelude(
         dev.pause(Duration::from_millis(SET_PSK_PRE_MS))?;
         send_psk(dev, blob, verbose, att)?;
     }
-    if dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx, 0, 0, 0).is_ok() {
+    if dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx[..], 0, 0, 0).is_ok() {
         att.turn_on_tls = Some(rx[..resp_len(1)].to_vec());
     }
     if blob.is_some() {
         dev.pause(Duration::from_millis(SET_PSK_TLS_ON_MS))?;
     }
+    dev.check_control()?;
     Ok(())
 }
 
@@ -571,7 +631,7 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
     };
 
     let n = r?;
-    if n < SC_RX_OFF || rx[0] != 0x5a {
+    if n < 16 || rx[0] != 0x5a {
         return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
     }
     let data_len = (rx[3] as usize) | ((rx[4] as usize) << 8);
@@ -606,10 +666,10 @@ fn poll_finger_state(dev: &mut PetaicDev, timeout_ms: u32, wanted: u8) -> io::Re
 
 fn request_image(dev: &mut PetaicDev) -> io::Result<()> {
     let region = [IMG_CTRL_PARAM, 0, 0, 0, 0, 0, 0];
-    let mut rx = [0u8; 64];
+    let mut rx = Zeroizing::new([0u8; 64]);
     dev.xfer_raw(
         PETAIT_CMD_TLS_CTRL, PETAIT_DIR_IN, PETAIT_ACCESS_WIDTH_32BIT,
-        PETAIT_OUTER_TYPE_STD, 0, &region, &mut rx, 1, 10, PETAIC_XFER_NO_IRQ,
+        PETAIT_OUTER_TYPE_STD, 0, &region, &mut rx[..], 1, 10, PETAIC_XFER_NO_IRQ,
     )?;
     Ok(())
 }
@@ -625,6 +685,13 @@ fn build_ssl_context(
     let mut b = SslContextBuilder::new(SslMethod::tls_server())
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     b.set_verify(SslVerifyMode::NONE);
+    b.set_options(
+        SslOptions::NO_COMPRESSION
+            | SslOptions::NO_TICKET
+            | SslOptions::NO_RENEGOTIATION
+            | SslOptions::CIPHER_SERVER_PREFERENCE,
+    );
+    b.set_session_cache_mode(SslSessionCacheMode::OFF);
     b.set_cipher_list("PSK-AES256-GCM-SHA384:PSK-AES128-GCM-SHA256")
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     b.set_min_proto_version(Some(SslVersion::TLS1_2))
@@ -660,8 +727,10 @@ fn build_ssl_context(
 }
 
 fn validate_peer_identity(seen: Option<&[u8]>, expected: Option<&[u8; psk::IDENTITY_LEN]>) -> io::Result<()> {
-    if expected.is_some_and(|want| seen != Some(want.as_slice())) {
-        return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+    if let Some(want) = expected {
+        if !seen.is_some_and(|got| psk::identity_eq(got, want)) {
+            return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+        }
     }
     Ok(())
 }
@@ -805,6 +874,9 @@ impl Engine {
         self.shared.phase = Phase::Handshake;
         self.shared.hs_leftover_len = 0;
         self.shared.hs_leftover_off = 0;
+        for (_, buf) in &mut self.shared.hs_trace {
+            buf.zeroize();
+        }
         self.shared.hs_trace.clear();
         self.shared.hs_trace_len = 0;
 
@@ -856,12 +928,13 @@ impl Engine {
         };
 
         att.tls = std::mem::take(&mut self.shared.hs_trace);
-        let from_sensor: Vec<u8> = att
-            .tls
-            .iter()
-            .filter(|(dir, _)| *dir == TlsDir::SensorToHost)
-            .flat_map(|(_, data)| data.iter().copied())
-            .collect();
+        let from_sensor: Zeroizing<Vec<u8>> = Zeroizing::new(
+            att.tls
+                .iter()
+                .filter(|(dir, _)| *dir == TlsDir::SensorToHost)
+                .flat_map(|(_, data)| data.iter().copied())
+                .collect(),
+        );
         att.identity = psk::client_psk_identity(&from_sensor);
 
         if self.key_id_readback {
@@ -1226,5 +1299,58 @@ mod tests {
         }
         assert!("shiba".parse::<PskMode>().is_err());
         assert_eq!(PskMode::default(), PskMode::Provision);
+    }
+
+    #[test]
+    fn ssl_context_prefers_aes256_and_disables_resumption() {
+        // Even when the client prefers AES128 first, server preference picks AES256
+        // and session tickets / resumption stay disabled across connections.
+        let ctx = build_ssl_context(&psk::WINDOWS_KEY, None, false).unwrap();
+        let key = psk::WINDOWS_KEY;
+        let presented = psk::identity(&key);
+        let connect_client = move |sock: UnixStream, saved: Option<openssl::ssl::SslSession>| {
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            std::thread::spawn(move || {
+                let mut b = SslConnector::builder(SslMethod::tls_client()).unwrap();
+                b.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+                b.set_cipher_list("PSK-AES128-GCM-SHA256:PSK-AES256-GCM-SHA384").unwrap();
+                b.set_psk_client_callback(move |_ssl, _hint, identity, psk| {
+                    identity[..psk::IDENTITY_LEN].copy_from_slice(&presented);
+                    identity[psk::IDENTITY_LEN] = 0;
+                    psk[..32].copy_from_slice(&key);
+                    Ok(32)
+                });
+                let cctx = b.build().into_context();
+                let mut ssl = Ssl::new(&cctx).unwrap();
+                if let Some(sess) = saved {
+                    unsafe {
+                        ssl.set_session(&sess).unwrap();
+                    }
+                }
+                let stream = ssl.connect(sock).ok()?;
+                Some((
+                    stream.ssl().session().map(|s| s.to_owned()),
+                    stream.ssl().session_reused(),
+                ))
+            })
+        };
+
+        let (host1, dev1) = UnixStream::pair().unwrap();
+        host1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let c1 = connect_client(dev1, None);
+        let s1 = Ssl::new(&ctx).unwrap().accept(host1).unwrap();
+        let (saved_sess, reused1) = c1.join().unwrap().unwrap();
+        assert!(!reused1);
+        assert!(!s1.ssl().session_reused());
+        assert_eq!(s1.ssl().current_cipher().unwrap().name(), "PSK-AES256-GCM-SHA384");
+
+        let (host2, dev2) = UnixStream::pair().unwrap();
+        host2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let c2 = connect_client(dev2, saved_sess);
+        let s2 = Ssl::new(&ctx).unwrap().accept(host2).unwrap();
+        let (_, reused2) = c2.join().unwrap().unwrap();
+        assert!(!reused2);
+        assert!(!s2.ssl().session_reused());
     }
 }

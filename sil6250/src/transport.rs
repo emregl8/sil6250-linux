@@ -3,6 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::num::NonZeroUsize;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -96,7 +97,14 @@ unsafe impl Send for PetaicDev {}
 
 impl PetaicDev {
     pub fn open(path: &str) -> std::io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(std::io::Error::from_raw_os_error(nix::libc::ENOTTY));
+        }
         let opened_offset = sleep_offset()?;
         let fd = file.as_raw_fd();
 
@@ -479,5 +487,24 @@ mod tests {
         }
         frame[9] = crate::proto::PETAIT_CMD_TLS_DATA;
         assert!(!is_psk_frame(&frame[..n]));
+    }
+
+    #[test]
+    fn open_rejects_regular_file_and_symlink() {
+        let pid = std::process::id();
+        let regular = std::env::temp_dir().join(format!("sil6250-test-regular-{pid}"));
+        let link = std::env::temp_dir().join(format!("sil6250-test-symlink-{pid}"));
+        let _ = std::fs::remove_file(&regular);
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&regular, b"").unwrap();
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+
+        let err_reg = PetaicDev::open(regular.to_str().unwrap()).err().unwrap();
+        assert_eq!(err_reg.raw_os_error(), Some(nix::libc::ENOTTY));
+        let err_link = PetaicDev::open(link.to_str().unwrap()).err().unwrap();
+        assert_eq!(err_link.raw_os_error(), Some(nix::libc::ELOOP));
+
+        let _ = std::fs::remove_file(&regular);
+        let _ = std::fs::remove_file(&link);
     }
 }

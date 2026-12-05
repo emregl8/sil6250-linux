@@ -234,7 +234,7 @@ fn prepared_match(probe: &Features, gallery: &[Features], threshold: i32) -> i32
 #[no_mangle]
 unsafe extern "C" fn sil6250_gallery_new(data: *const u8, len: usize) -> *mut Gallery {
     ffi_guard(ptr::null_mut(), || {
-        if data.is_null() || len > MAX_GALLERY_BYTES {
+        if data.is_null() || len == 0 || len > MAX_GALLERY_BYTES {
             return ptr::null_mut();
         }
         parse_gallery(std::slice::from_raw_parts(data, len))
@@ -290,7 +290,7 @@ unsafe extern "C" fn sil6250_probe_matches(
 #[no_mangle]
 unsafe extern "C" fn sil6250_gallery_valid(gallery: *const u8, gallery_len: usize) -> bool {
     ffi_guard(false, || {
-        if gallery.is_null() || gallery_len > MAX_GALLERY_BYTES {
+        if gallery.is_null() || gallery_len == 0 || gallery_len > MAX_GALLERY_BYTES {
             return false;
         }
         parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)).is_some()
@@ -308,6 +308,7 @@ unsafe extern "C" fn sil6250_frame_score(
         if raw.is_null()
             || gallery.is_null()
             || raw_len != IMG_SIZE
+            || gallery_len == 0
             || gallery_len > MAX_GALLERY_BYTES
         {
             return -1;
@@ -332,6 +333,7 @@ unsafe extern "C" fn sil6250_frame_matches(
         if raw.is_null()
             || gallery.is_null()
             || raw_len != IMG_SIZE
+            || gallery_len == 0
             || gallery_len > MAX_GALLERY_BYTES
             || !(1..=MAX_KPTS as i32).contains(&threshold)
         {
