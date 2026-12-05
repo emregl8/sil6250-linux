@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..9927d9c7
+index 00000000..ecfa2f98
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,975 @@
+@@ -0,0 +1,1019 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -23,6 +23,7 @@ index 00000000..9927d9c7
 +#define QUALITY_MIN 0.52f
 +#define MATCH_THRESHOLD 5
 +#define MAX_REDUNDANT (ENROLL_STAGES * 4)
++#define MAX_POOR_SCANS 8
 +#define VERIFY_SCANS 3
 +#define VERIFY_RETRY_SECONDS 8
 +#define REOPEN_ATTEMPTS 5
@@ -103,6 +104,7 @@ index 00000000..9927d9c7
 +{
 +  GByteArray *gallery;
 +  gboolean matched;
++  gboolean retry_error;
 +  gint match_index;
 +} OperationResult;
 +
@@ -110,6 +112,8 @@ index 00000000..9927d9c7
 +{
 +  FpDevice *device;
 +  guint stage;
++  gboolean has_retry;
++  FpDeviceRetry retry;
 +} Progress;
 +
 +typedef struct
@@ -149,7 +153,9 @@ index 00000000..9927d9c7
 +
 +  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_ENROLL &&
 +      !fpi_device_action_is_cancelled (device))
-+    fpi_device_enroll_progress (device, progress->stage, NULL, NULL);
++    fpi_device_enroll_progress (device, progress->stage, NULL,
++                                progress->has_retry ?
++                                fpi_device_retry_new (progress->retry) : NULL);
 +  return G_SOURCE_REMOVE;
 +}
 +
@@ -181,6 +187,17 @@ index 00000000..9927d9c7
 +  Progress *progress = g_new0 (Progress, 1);
 +  progress->device = g_object_ref (g_task_get_source_object (task));
 +  progress->stage = stage;
++  queue_on_task_context (task, report_progress, progress, progress_free);
++}
++
++static void
++queue_progress_retry (GTask *task, guint stage, FpDeviceRetry retry)
++{
++  Progress *progress = g_new0 (Progress, 1);
++  progress->device = g_object_ref (g_task_get_source_object (task));
++  progress->stage = stage;
++  progress->has_retry = TRUE;
++  progress->retry = retry;
 +  queue_on_task_context (task, report_progress, progress, progress_free);
 +}
 +
@@ -359,6 +376,7 @@ index 00000000..9927d9c7
 +  guint accepted = 0;
 +  guint redundant = 0;
 +  guint scanned = 0;
++  guint poor_scans = 0;
 +  guint recoveries = 0;
 +  guint reopen_budget = REOPEN_ATTEMPTS;
 +  gboolean has_deadline = (op->kind == OP_ENROLL);
@@ -411,6 +429,7 @@ index 00000000..9927d9c7
 +        {
 +          recoveries = 0;
 +          scanned = 0;
++          poor_scans = 0;
 +          has_retry_deadline = FALSE;
 +          reopen_budget = RESUME_REOPEN_ATTEMPTS;
 +          if (g_cancellable_is_cancelled (cancellable))
@@ -437,6 +456,7 @@ index 00000000..9927d9c7
 +            {
 +              recoveries = 0;
 +              scanned = 0;
++              poor_scans = 0;
 +              has_retry_deadline = FALSE;
 +              reopen_budget = RESUME_REOPEN_ATTEMPTS;
 +              continue;
@@ -468,6 +488,7 @@ index 00000000..9927d9c7
 +        {
 +          recoveries = 0;
 +          scanned = 0;
++          poor_scans = 0;
 +          has_retry_deadline = FALSE;
 +          reopen_budget = RESUME_REOPEN_ATTEMPTS;
 +          continue;
@@ -504,9 +525,19 @@ index 00000000..9927d9c7
 +        }
 +      if (quality < QUALITY_MIN)
 +        {
++          if (op->kind == OP_ENROLL)
++            queue_progress_retry (task, accepted, FP_DEVICE_RETRY_CENTER_FINGER);
++          else if (++poor_scans >= MAX_POOR_SCANS)
++            {
++              result->retry_error = TRUE;
++              g_task_return_pointer (task, result, operation_result_free);
++              result = NULL;
++              goto out;
++            }
 +          sil6250_engine_wait_lift (engine, 4000);
 +          continue;
 +        }
++      poor_scans = 0;
 +
 +      if (op->kind != OP_ENROLL)
 +        {
@@ -558,6 +589,7 @@ index 00000000..9927d9c7
 +                                       FP_FINGER_STATUS_PRESENT);
 +                  recoveries = 0;
 +                  scanned = 0;
++                  poor_scans = 0;
 +                  has_retry_deadline = FALSE;
 +                  reopen_budget = RESUME_REOPEN_ATTEMPTS;
 +                  continue;
@@ -717,18 +749,30 @@ index 00000000..9927d9c7
 +  else if (op->kind == OP_VERIFY)
 +    {
 +      if (error == NULL)
-+        fpi_device_verify_report (device,
-+                                  result->matched ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
-+                                  NULL, NULL);
++        {
++          if (result->retry_error)
++            fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL,
++                                      fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++          else
++            fpi_device_verify_report (device,
++                                      result->matched ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
++                                      NULL, NULL);
++        }
 +      fpi_device_verify_complete (device, g_steal_pointer (&error));
 +    }
 +  else
 +    {
 +      if (error == NULL)
 +        {
-+          FpPrint *match = result->match_index < 0 ? NULL :
-+                           g_ptr_array_index (op->prints, result->match_index);
-+          fpi_device_identify_report (device, match, NULL, NULL);
++          if (result->retry_error)
++            fpi_device_identify_report (device, NULL, NULL,
++                                        fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++          else
++            {
++              FpPrint *match = result->match_index < 0 ? NULL :
++                               g_ptr_array_index (op->prints, result->match_index);
++              fpi_device_identify_report (device, match, NULL, NULL);
++            }
 +        }
 +      fpi_device_identify_complete (device, g_steal_pointer (&error));
 +    }
@@ -1069,10 +1113,10 @@ index d218e04d..3e8df9af 100644
      'fpi-ssm',
 diff --git a/tests/test-sil6250.c b/tests/test-sil6250.c
 new file mode 100644
-index 00000000..b03890f3
+index 00000000..e1075bd2
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,994 @@
+@@ -0,0 +1,1079 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
@@ -1433,6 +1477,39 @@ index 00000000..b03890f3
 +}
 +
 +static void
++test_repeated_low_quality_verify (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean match = TRUE;
++  (void) data;
++  for (guint i = 0; i < G_N_ELEMENTS (mock.qualities); i++)
++    mock.qualities[i] = 0.1f;
++  g_assert_false (verify (fixture, &match, &error));
++  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++  g_assert_false (match);
++  g_assert_cmpint (mock.captures, ==, 8);
++  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++static void
++test_repeated_low_quality_identify (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(GError) error = NULL;
++  (void) data;
++  for (guint i = 0; i < G_N_ELEMENTS (mock.qualities); i++)
++    mock.qualities[i] = 0.1f;
++  g_ptr_array_add (prints, fixture->print);
++  g_assert_false (fp_device_identify_sync (fixture->device, prints, NULL,
++                                           NULL, NULL, &match, NULL, &error));
++  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++  g_assert_null (match);
++  g_assert_cmpint (mock.captures, ==, 8);
++  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++static void
 +test_invalid_quality (Fixture *fixture, gconstpointer data)
 +{
 +  const gfloat qualities[] = { NAN, INFINITY, -1.0f, 1.1f };
@@ -1645,6 +1722,55 @@ index 00000000..b03890f3
 +  g_object_get (print, "fpi-data", &gallery, NULL);
 +  g_assert_cmpuint (g_variant_get_size (gallery), ==, 15 * 8);
 +  g_assert_cmpint (mock.captures, ==, 15);
++  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++typedef struct
++{
++  gint stages;
++  gint retries;
++  gint retry_stage;
++} EnrollProgressCounts;
++
++static void
++on_enroll_progress (FpDevice *device,
++                    gint      completed_stages,
++                    FpPrint  *print,
++                    gpointer  user_data,
++                    GError   *error)
++{
++  EnrollProgressCounts *counts = user_data;
++  (void) device;
++  (void) print;
++  if (error != NULL)
++    {
++      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++      counts->retries++;
++      counts->retry_stage = completed_stages;
++    }
++  else
++    {
++      counts->stages = completed_stages;
++    }
++}
++
++static void
++test_enroll_low_quality_retry (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++  EnrollProgressCounts counts = { 0, 0, -1 };
++  (void) data;
++  mock.qualities[0] = 0.1f;
++  print = fp_device_enroll_sync (fixture->device, template, NULL,
++                                 on_enroll_progress, &counts, &error);
++  g_assert_no_error (error);
++  g_assert_nonnull (print);
++  g_assert_cmpint (counts.retries, ==, 1);
++  g_assert_cmpint (counts.retry_stage, ==, 0);
++  g_assert_cmpint (counts.stages, ==, 15);
++  g_assert_cmpint (mock.captures, ==, 16);
 +  g_assert_cmpint (mock.freed, ==, 1);
 +}
 +
@@ -2043,6 +2169,7 @@ index 00000000..b03890f3
 +  ADD_TEST ("verify/reject", test_verify_rejects);
 +  ADD_TEST ("verify/lift-timeout", test_lift_timeout);
 +  ADD_TEST ("verify/low-quality", test_low_quality_retry);
++  ADD_TEST ("verify/repeated-low-quality", test_repeated_low_quality_verify);
 +  ADD_TEST ("verify/invalid-gallery", test_invalid_gallery);
 +  ADD_TEST ("verify/invalid-quality", test_invalid_quality);
 +  ADD_TEST ("verify/matching-error", test_matching_error);
@@ -2060,8 +2187,10 @@ index 00000000..b03890f3
 +  ADD_TEST ("verify/suspend-reopen-retry", test_verify_suspend_reopen_retry);
 +  ADD_TEST ("identify/empty", test_empty_identify);
 +  ADD_TEST ("identify/gallery-index", test_identify_gallery_index);
++  ADD_TEST ("identify/repeated-low-quality", test_repeated_low_quality_identify);
 +  ADD_TEST ("identify/suspend-resume", test_identify_suspend_resume);
 +  ADD_TEST ("enroll/complete", test_enroll);
++  ADD_TEST ("enroll/low-quality-retry", test_enroll_low_quality_retry);
 +  ADD_TEST ("enroll/cancel", test_cancel_enroll);
 +  ADD_TEST ("enroll/suspend", test_enroll_suspend);
 +#undef ADD_TEST
