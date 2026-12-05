@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..c901a737
+index 00000000..4feb7787
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,955 @@
+@@ -0,0 +1,961 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -14,6 +14,7 @@ index 00000000..c901a737
 +#include <fcntl.h>
 +#include <math.h>
 +#include <string.h>
++#include <sys/stat.h>
 +#include <unistd.h>
 +
 +G_DEFINE_AUTOPTR_CLEANUP_FUNC (Sil6250Probe, sil6250_probe_free)
@@ -827,10 +828,15 @@ index 00000000..c901a737
 +{
 +  const gchar *path = fpi_device_get_udev_data (device,
 +                                                FPI_DEVICE_UDEV_SUBTYPE_MISC);
-+  int fd = path ? open (path, O_RDWR | O_CLOEXEC) : -1;
-+  if (fd < 0)
-+    fpi_device_open_complete (device,
-+                              fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++  struct stat st;
++  int fd = path ? open (path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
++  if (fd < 0 || fstat (fd, &st) != 0 || !S_ISCHR (st.st_mode))
++    {
++      if (fd >= 0)
++        close (fd);
++      fpi_device_open_complete (device,
++                                fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++    }
 +  else
 +    {
 +      close (fd);
@@ -1049,16 +1055,18 @@ index d218e04d..3e8df9af 100644
      'fpi-ssm',
 diff --git a/tests/test-sil6250.c b/tests/test-sil6250.c
 new file mode 100644
-index 00000000..e0687fa4
+index 00000000..b03890f3
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,994 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
 +#include <sil6250_ffi.h>
++#include <glib/gstdio.h>
 +#include <string.h>
 +#include <math.h>
++#include <unistd.h>
 +
 +GType fpi_device_sil6250_get_type (void);
 +
@@ -1979,10 +1987,41 @@ index 00000000..e0687fa4
 +  g_main_loop_unref (st.loop);
 +}
 +
++static void
++test_open_rejects_non_char_and_symlink (void)
++{
++  g_autoptr(GError) error = NULL;
++  g_autofree gchar *dir = g_dir_make_tmp ("sil6250-open-test-XXXXXX", &error);
++  g_assert_no_error (error);
++  g_assert_nonnull (dir);
++
++  g_autofree gchar *regular = g_build_filename (dir, "regular", NULL);
++  g_autofree gchar *link_path = g_build_filename (dir, "link", NULL);
++  g_assert_true (g_file_set_contents (regular, "", 0, &error));
++  g_assert_no_error (error);
++  g_assert_cmpint (symlink ("/dev/null", link_path), ==, 0);
++
++  const gchar *bad_paths[] = { regular, link_path };
++  for (guint i = 0; i < G_N_ELEMENTS (bad_paths); i++)
++    {
++      g_autoptr(FpDevice) dev = g_object_new (fpi_device_sil6250_get_type (),
++                                              "fpi-udev-data-misc", bad_paths[i], NULL);
++      g_autoptr(GError) open_err = NULL;
++      g_assert_false (fp_device_open_sync (dev, NULL, &open_err));
++      g_assert_error (open_err, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL);
++    }
++
++  g_unlink (link_path);
++  g_unlink (regular);
++  g_rmdir (dir);
++}
++
 +int
 +main (int argc, char **argv)
 +{
 +  g_test_init (&argc, &argv, NULL);
++  g_test_add_func ("/sil6250/open/reject-non-char-and-symlink",
++                   test_open_rejects_non_char_and_symlink);
 +#define ADD_TEST(name, function) \
 +  g_test_add ("/sil6250/" name, Fixture, NULL, setup, function, teardown)
 +  ADD_TEST ("verify/match", test_verify_match);

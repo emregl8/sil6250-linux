@@ -1,5 +1,5 @@
 diff --git a/libfprint/fp-context.c b/libfprint/fp-context.c
-index 70d4062abc5009f1cee99d8ef9e05702b0b37b28..80efe4ba639d0f88b1118e55be414c7e34c0de37 100644
+index 70d4062..f546c66 100644
 --- a/libfprint/fp-context.c
 +++ b/libfprint/fp-context.c
 @@ -479,6 +479,7 @@ fp_context_enumerate (FpContext *context)
@@ -19,21 +19,26 @@ index 70d4062abc5009f1cee99d8ef9e05702b0b37b28..80efe4ba639d0f88b1118e55be414c7e
  
              if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV)
                {
-@@ -530,6 +531,22 @@ fp_context_enumerate (FpContext *context)
+@@ -530,6 +531,27 @@ fp_context_enumerate (FpContext *context)
                  if (matched_hidraw == NULL)
                    continue;
                }
 +            if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_MISC)
 +              {
-+                g_autofree gchar *acpi_component = g_strdup_printf ("/%s:", entry->misc_acpi_id);
++                g_autofree gchar *acpi_prefix = g_strdup_printf ("%s:", entry->misc_acpi_id);
++                gsize acpi_prefix_len = strlen (acpi_prefix);
 +
 +                for (matched_misc = misc_devices; matched_misc; matched_misc = matched_misc->next)
 +                  {
 +                    GUdevDevice *candidate = matched_misc->data;
-+                    const gchar *sysfs = g_udev_device_get_sysfs_path (candidate);
++                    g_autoptr(GUdevDevice) parent = g_udev_device_get_parent (candidate);
++                    const gchar *parent_name = parent ? g_udev_device_get_name (parent) : NULL;
++                    const gchar *parent_subsys = parent ? g_udev_device_get_subsystem (parent) : NULL;
 +
 +                    if (g_strcmp0 (g_udev_device_get_name (candidate), entry->misc_name) == 0 &&
-+                        sysfs && strstr (sysfs, acpi_component))
++                        g_strcmp0 (parent_subsys, "platform") == 0 &&
++                        parent_name && g_str_has_prefix (parent_name, acpi_prefix) &&
++                        parent_name[acpi_prefix_len] != '\0')
 +                      break;
 +                  }
 +                if (matched_misc == NULL)
@@ -42,7 +47,7 @@ index 70d4062abc5009f1cee99d8ef9e05702b0b37b28..80efe4ba639d0f88b1118e55be414c7e
              priv->pending_devices++;
              g_async_initable_new_async (driver,
                                          G_PRIORITY_LOW,
-@@ -539,6 +556,7 @@ fp_context_enumerate (FpContext *context)
+@@ -539,6 +561,7 @@ fp_context_enumerate (FpContext *context)
                                          "fpi-driver-data", entry->driver_data,
                                          "fpi-udev-data-spidev", (matched_spidev ? g_udev_device_get_device_file (matched_spidev->data) : NULL),
                                          "fpi-udev-data-hidraw", (matched_hidraw ? g_udev_device_get_device_file (matched_hidraw->data) : NULL),
@@ -50,7 +55,7 @@ index 70d4062abc5009f1cee99d8ef9e05702b0b37b28..80efe4ba639d0f88b1118e55be414c7e
                                          NULL);
              /* remove entries from list to avoid conflicts */
              if (matched_spidev)
-@@ -551,12 +569,18 @@ fp_context_enumerate (FpContext *context)
+@@ -551,12 +574,18 @@ fp_context_enumerate (FpContext *context)
                  g_object_unref (matched_hidraw->data);
                  hidraw_devices = g_list_delete_link (hidraw_devices, matched_hidraw);
                }
@@ -70,7 +75,7 @@ index 70d4062abc5009f1cee99d8ef9e05702b0b37b28..80efe4ba639d0f88b1118e55be414c7e
  #endif
  
 diff --git a/libfprint/fp-device-private.h b/libfprint/fp-device-private.h
-index 1c3702fa42dc6c68b35384b369751775c9aa8346..c8253c62dac63a5b01ae20fcc9180dbfb38b3093 100644
+index 1c3702f..c8253c6 100644
 --- a/libfprint/fp-device-private.h
 +++ b/libfprint/fp-device-private.h
 @@ -49,6 +49,7 @@ typedef struct
@@ -82,7 +87,7 @@ index 1c3702fa42dc6c68b35384b369751775c9aa8346..c8253c62dac63a5b01ae20fcc9180dbf
  
    gboolean        is_removed;
 diff --git a/libfprint/fp-device.c b/libfprint/fp-device.c
-index 115063d5bc1e15769837991ad807bc7d652ea32c..2a5015c64cf00b33b139006e59502ff8a55cf21e 100644
+index 115063d..2a5015c 100644
 --- a/libfprint/fp-device.c
 +++ b/libfprint/fp-device.c
 @@ -53,6 +53,7 @@ enum {
@@ -143,7 +148,7 @@ index 115063d5bc1e15769837991ad807bc7d652ea32c..2a5015c64cf00b33b139006e59502ff8
    /**
     * FpDevice::fpi-driver-data: (skip)
 diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
-index 9500b3acb2c498c1f3ac41494833000d01d038c7..6a1f9f320c4fc785605a0baa1139fd634c9729e2 100644
+index 9500b3a..6a1f9f3 100644
 --- a/libfprint/fpi-device.c
 +++ b/libfprint/fpi-device.c
 @@ -503,7 +503,7 @@ fpi_device_get_usb_device (FpDevice *device)
@@ -166,7 +171,7 @@ index 9500b3acb2c498c1f3ac41494833000d01d038c7..6a1f9f320c4fc785605a0baa1139fd63
        g_return_val_if_reached (NULL);
        return NULL;
 diff --git a/libfprint/fpi-device.h b/libfprint/fpi-device.h
-index b17c10df7b4d57f247eab3e79bd2ccd69689e2bc..9919078dd9292a37530cef823af7811d72dab567 100644
+index b17c10d..9919078 100644
 --- a/libfprint/fpi-device.h
 +++ b/libfprint/fpi-device.h
 @@ -28,12 +28,14 @@
@@ -203,7 +208,7 @@ index b17c10df7b4d57f247eab3e79bd2ccd69689e2bc..9919078dd9292a37530cef823af7811d
    };
    guint64 driver_data;
 diff --git a/libfprint/fprint-list-metainfo.c b/libfprint/fprint-list-metainfo.c
-index 36e9ecf261da6bcdd97504887896fc9eb161bbb1..750a31a23199efc7c88934be5efd248b2bcf6d03 100644
+index 36e9ecf..750a31a 100644
 --- a/libfprint/fprint-list-metainfo.c
 +++ b/libfprint/fprint-list-metainfo.c
 @@ -66,7 +66,26 @@ usb_driver_devices_append (GPtrArray           *devices_list,
@@ -256,7 +261,7 @@ index 36e9ecf261da6bcdd97504887896fc9eb161bbb1..750a31a23199efc7c88934be5efd248b
  
        if (i < devices_list->len - 1)
 diff --git a/libfprint/fprint-list-supported-devices.c b/libfprint/fprint-list-supported-devices.c
-index 1b02c0b2ce2629445bd0483953786655e3227e64..b64bed75edc6bdb19e87fc7ba2ef9d7157443a8b 100644
+index 1b02c0b..b64bed7 100644
 --- a/libfprint/fprint-list-supported-devices.c
 +++ b/libfprint/fprint-list-supported-devices.c
 @@ -29,7 +29,7 @@
@@ -327,7 +332,7 @@ index 1b02c0b2ce2629445bd0483953786655e3227e64..b64bed75edc6bdb19e87fc7ba2ef9d71
    g_hash_table_destroy (printed);
  
 diff --git a/tests/test-fpi-device.c b/tests/test-fpi-device.c
-index 165532d7bb58132e247c4b162191945d6e804227..3c46748827eb17fd83f2f8b7dd1b438c308ddb95 100644
+index 165532d..3c46748 100644
 --- a/tests/test-fpi-device.c
 +++ b/tests/test-fpi-device.c
 @@ -4062,6 +4062,28 @@ test_fp_print_equal_different_types (void)
