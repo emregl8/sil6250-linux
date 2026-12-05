@@ -1,8 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
+index 00000000..c901a737
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,955 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -24,6 +25,8 @@ new file mode 100644
 +#define VERIFY_SCANS 3
 +#define VERIFY_RETRY_SECONDS 8
 +#define REOPEN_ATTEMPTS 5
++#define RESUME_REOPEN_ATTEMPTS 15
++#define IO_CONTROL_TIMEOUT_MS 15000
 +
 +typedef guint8 RawImage[SIL6250_IMAGE_SIZE];
 +typedef guint8 FeatureBuffer[SIL6250_MAX_FEATURE_SIZE];
@@ -58,7 +61,14 @@ new file mode 100644
 +
 +typedef struct _FpiDeviceSil6250
 +{
-+  FpDevice parent;
++  FpDevice      parent;
++  GMutex        state_lock;
++  GCond         state_cond;
++  gboolean      worker_active;
++  gboolean      suspend_requested;
++  gboolean      suspend_ack_sent;
++  guint64       suspend_gen;
++  GCancellable *scan_cancellable;
 +} FpiDeviceSil6250;
 +
 +typedef struct _FpiDeviceSil6250Class
@@ -79,11 +89,13 @@ new file mode 100644
 +
 +typedef struct
 +{
-+  OperationKind kind;
-+  gchar *path;
++  OperationKind  kind;
++  gchar         *path;
 +  Sil6250Gallery *gallery;
-+  GPtrArray *galleries;
-+  GPtrArray *prints;
++  GPtrArray     *galleries;
++  GPtrArray     *prints;
++  GCancellable  *scan_cancellable;
++  gulong         cancel_handler_id;
 +} Operation;
 +
 +typedef struct
@@ -114,6 +126,7 @@ new file mode 100644
 +  g_clear_pointer (&op->path, g_free);
 +  g_clear_pointer (&op->galleries, g_ptr_array_unref);
 +  g_clear_pointer (&op->prints, g_ptr_array_unref);
++  g_clear_object (&op->scan_cancellable);
 +  g_free (op);
 +}
 +
@@ -196,40 +209,177 @@ new file mode 100644
 +  return g_cancellable_is_cancelled (cancellable);
 +}
 +
++typedef struct
++{
++  FpDevice *device;
++  guint64   gen;
++} SuspendAck;
++
++static void
++suspend_ack_free (gpointer data)
++{
++  SuspendAck *ack = data;
++  g_object_unref (ack->device);
++  g_free (ack);
++}
++
++static gboolean
++complete_suspend_idle (gpointer data)
++{
++  SuspendAck *ack = data;
++  FpDevice *device = ack->device;
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
++  gboolean do_complete = FALSE;
++
++  g_mutex_lock (&self->state_lock);
++  if (self->suspend_requested &&
++      !self->suspend_ack_sent &&
++      self->suspend_gen == ack->gen)
++    {
++      self->suspend_ack_sent = TRUE;
++      do_complete = TRUE;
++    }
++  g_mutex_unlock (&self->state_lock);
++
++  if (do_complete)
++    fpi_device_suspend_complete (device, NULL);
++
++  return G_SOURCE_REMOVE;
++}
++
++static void
++queue_suspend_ack (GTask *task, guint64 gen)
++{
++  SuspendAck *ack = g_new0 (SuspendAck, 1);
++  ack->device = g_object_ref (g_task_get_source_object (task));
++  ack->gen = gen;
++  g_main_context_invoke_full (g_task_get_context (task), G_PRIORITY_DEFAULT,
++                              complete_suspend_idle, ack, suspend_ack_free);
++}
++
++static guint32
++control_timeout_ms (gboolean has_deadline, gint64 deadline)
++{
++  if (!has_deadline)
++    return IO_CONTROL_TIMEOUT_MS;
++
++  gint64 remaining_ms = (deadline - g_get_monotonic_time ()) / 1000;
++  if (remaining_ms <= 0)
++    return 1;
++  return (guint32) MIN (remaining_ms, IO_CONTROL_TIMEOUT_MS);
++}
++
++static void
++wait_interruptible_ms (FpiDeviceSil6250 *self,
++                       GCancellable     *cancellable,
++                       GCancellable     *scan_cancellable,
++                       guint             delay_ms)
++{
++  gint64 end_time = g_get_monotonic_time () + (gint64) delay_ms * 1000;
++
++  g_mutex_lock (&self->state_lock);
++  while (!self->suspend_requested &&
++         !g_cancellable_is_cancelled (cancellable) &&
++         !g_cancellable_is_cancelled (scan_cancellable))
++    {
++      if (!g_cond_wait_until (&self->state_cond, &self->state_lock, end_time))
++        break;
++    }
++  g_mutex_unlock (&self->state_lock);
++}
++
++static gboolean
++pause_for_suspend (FpiDeviceSil6250 *self,
++                   GTask            *task,
++                   GCancellable     *cancellable,
++                   Sil6250Engine   **engine_ptr,
++                   GCancellable    **scan_cancellable_ptr)
++{
++  gboolean suspended = FALSE;
++  guint64 acked_gen = 0;
++
++  g_mutex_lock (&self->state_lock);
++  if (!self->suspend_requested || g_cancellable_is_cancelled (cancellable))
++    {
++      g_mutex_unlock (&self->state_lock);
++      return FALSE;
++    }
++  g_mutex_unlock (&self->state_lock);
++
++  /* Close /dev/sil6250 before telling libfprint the device is ready to sleep. */
++  g_clear_pointer (engine_ptr, sil6250_engine_free);
++
++  g_mutex_lock (&self->state_lock);
++  while (self->suspend_requested && !g_cancellable_is_cancelled (cancellable))
++    {
++      suspended = TRUE;
++      if (acked_gen != self->suspend_gen)
++        {
++          acked_gen = self->suspend_gen;
++          queue_suspend_ack (task, acked_gen);
++        }
++      g_cond_wait (&self->state_cond, &self->state_lock);
++    }
++
++  if (!g_cancellable_is_cancelled (cancellable))
++    {
++      g_clear_object (&self->scan_cancellable);
++      self->scan_cancellable = g_cancellable_new ();
++      g_set_object (scan_cancellable_ptr, self->scan_cancellable);
++    }
++  g_mutex_unlock (&self->state_lock);
++
++  return suspended;
++}
++
 +static void
 +scan_worker (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
 +{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) source;
 +  Operation *op = task_data;
-+  Sil6250Engine *engine;
-+  OperationResult *result;
++  Sil6250Engine *engine = NULL;
++  OperationResult *result = NULL;
++  g_autoptr(GCancellable) scan_cancellable = g_object_ref (op->scan_cancellable);
 +  g_autoptr(SensitiveBytes) kept_frames = NULL;
 +  guint accepted = 0;
 +  guint redundant = 0;
 +  guint scanned = 0;
 +  guint recoveries = 0;
-+  gint64 deadline;
-+  gint64 retry_deadline;
++  guint reopen_budget = REOPEN_ATTEMPTS;
++  gboolean has_deadline = (op->kind == OP_ENROLL);
++  gboolean has_retry_deadline = FALSE;
++  gint64 deadline = has_deadline ? (g_get_monotonic_time () + 300 * G_USEC_PER_SEC) : 0;
++  gint64 retry_deadline = 0;
 +
-+  (void) source;
-+  deadline = g_get_monotonic_time () +
-+             (op->kind == OP_ENROLL ? 300 : 45) * G_USEC_PER_SEC;
-+  engine = sil6250_engine_new (op->path);
-+  if (engine == NULL)
++  if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
++    reopen_budget = RESUME_REOPEN_ATTEMPTS;
++
++  if (g_cancellable_is_cancelled (cancellable))
 +    {
-+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                               "Could not open SIL6250 sensor");
-+      return;
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                               "SIL6250 scan cancelled");
++      goto out;
 +    }
 +
-+  if (!sil6250_engine_set_control (engine,
-+                                    MAX (1, (deadline - g_get_monotonic_time ()) / 1000),
-+                                    scan_cancelled, cancellable))
++  if (reopen_budget == REOPEN_ATTEMPTS)
 +    {
-+      sil6250_engine_free (engine);
-+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                               "Could not set SIL6250 operation deadline");
-+      return;
++      engine = sil6250_engine_new (op->path);
++      if (engine == NULL)
++        {
++          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not open SIL6250 sensor");
++          goto out;
++        }
++      if (!sil6250_engine_set_control (engine,
++                                       control_timeout_ms (has_deadline, deadline),
++                                       scan_cancelled, scan_cancellable))
++        {
++          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not set SIL6250 operation deadline");
++          goto out;
++        }
 +    }
++
 +  result = g_new0 (OperationResult, 1);
 +  result->match_index = -1;
 +  if (op->kind == OP_ENROLL)
@@ -237,20 +387,79 @@ new file mode 100644
 +      result->gallery = g_byte_array_sized_new (ENROLL_STAGES * (sizeof (guint32) + SIL6250_MAX_FEATURE_SIZE));
 +      kept_frames = g_byte_array_sized_new (ENROLL_STAGES * SIL6250_IMAGE_SIZE);
 +    }
-+  retry_deadline = deadline;
 +
 +  while (!g_cancellable_is_cancelled (cancellable) &&
-+         g_get_monotonic_time () < deadline &&
-+         g_get_monotonic_time () < retry_deadline)
++         (!has_deadline || g_get_monotonic_time () < deadline) &&
++         (!has_retry_deadline || g_get_monotonic_time () < retry_deadline))
 +    {
++      if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
++        {
++          recoveries = 0;
++          scanned = 0;
++          has_retry_deadline = FALSE;
++          reopen_budget = RESUME_REOPEN_ATTEMPTS;
++          if (g_cancellable_is_cancelled (cancellable))
++            break;
++        }
++
++      if (engine == NULL)
++        {
++          for (guint attempt = 0; attempt < reopen_budget &&
++               !g_cancellable_is_cancelled (cancellable) &&
++               !g_cancellable_is_cancelled (scan_cancellable) &&
++               (!has_deadline || g_get_monotonic_time () < deadline); attempt++)
++            {
++              engine = sil6250_engine_new (op->path);
++              if (engine != NULL &&
++                  sil6250_engine_set_control (engine,
++                                              control_timeout_ms (has_deadline, deadline),
++                                              scan_cancelled, scan_cancellable))
++                break;
++              g_clear_pointer (&engine, sil6250_engine_free);
++              wait_interruptible_ms (self, cancellable, scan_cancellable, 200);
++            }
++          if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
++            {
++              recoveries = 0;
++              scanned = 0;
++              has_retry_deadline = FALSE;
++              reopen_budget = RESUME_REOPEN_ATTEMPTS;
++              continue;
++            }
++          if (g_cancellable_is_cancelled (cancellable))
++            break;
++          if (engine == NULL)
++            {
++              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                       "Could not reopen SIL6250 sensor after sleep");
++              goto out;
++            }
++          reopen_budget = REOPEN_ATTEMPTS;
++        }
++      else if (!sil6250_engine_set_control (engine,
++                                            control_timeout_ms (has_deadline, deadline),
++                                            scan_cancelled, scan_cancellable))
++        {
++          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not set SIL6250 operation deadline");
++          goto out;
++        }
++
 +      g_auto(RawImage) raw = { 0 };
 +      gint captured = sil6250_engine_capture (engine, 1000, raw, sizeof raw);
 +      gfloat quality;
 +
++      if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
++        {
++          recoveries = 0;
++          scanned = 0;
++          has_retry_deadline = FALSE;
++          reopen_budget = RESUME_REOPEN_ATTEMPTS;
++          continue;
++        }
 +      if (g_cancellable_is_cancelled (cancellable))
 +        break;
-+      if (captured == SIL6250_CAPTURE_STALE ||
-+          (captured < 0 && recoveries > 0 && recoveries < REOPEN_ATTEMPTS))
++      if (captured == SIL6250_CAPTURE_STALE || captured < 0)
 +        {
 +          if (++recoveries > REOPEN_ATTEMPTS)
 +            {
@@ -258,36 +467,9 @@ new file mode 100644
 +                                       "SIL6250 sensor did not recover after sleep");
 +              goto out;
 +            }
-+          sil6250_engine_free (engine);
-+          engine = NULL;
-+          for (guint attempt = 0; attempt < REOPEN_ATTEMPTS &&
-+               !g_cancellable_is_cancelled (cancellable) &&
-+               g_get_monotonic_time () < deadline; attempt++)
-+            {
-+              engine = sil6250_engine_new (op->path);
-+              if (engine != NULL &&
-+                  sil6250_engine_set_control (engine,
-+                                              MAX (1, (deadline - g_get_monotonic_time ()) / 1000),
-+                                              scan_cancelled, cancellable))
-+                break;
-+              g_clear_pointer (&engine, sil6250_engine_free);
-+              g_usleep (100000);
-+            }
-+          if (engine == NULL && !g_cancellable_is_cancelled (cancellable))
-+            {
-+              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                       "Could not reopen SIL6250 sensor after sleep");
-+              goto out;
-+            }
-+          if (engine == NULL)
-+            break;
++          g_clear_pointer (&engine, sil6250_engine_free);
++          reopen_budget = (captured == SIL6250_CAPTURE_STALE) ? RESUME_REOPEN_ATTEMPTS : REOPEN_ATTEMPTS;
 +          continue;
-+        }
-+      if (captured < 0)
-+        {
-+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                   "SIL6250 capture failed");
-+          goto out;
 +        }
 +      if (captured == 0)
 +        {
@@ -344,19 +526,40 @@ new file mode 100644
 +                  break;
 +                }
 +            }
-+          if (g_cancellable_is_cancelled (cancellable) || g_get_monotonic_time () >= deadline)
++          if (g_cancellable_is_cancelled (cancellable) ||
++              (has_deadline && g_get_monotonic_time () >= deadline))
 +            break;
-+          if (result->matched || ++scanned == VERIFY_SCANS ||
-+              !sil6250_engine_wait_lift (engine, 4000))
++          if (result->matched || ++scanned == VERIFY_SCANS)
 +            {
++              g_task_return_pointer (task, result, operation_result_free);
++              result = NULL;
++              goto out;
++            }
++          if (!sil6250_engine_wait_lift (engine, 4000))
++            {
++              if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
++                {
++                  queue_finger_status (task, action, FP_FINGER_STATUS_NEEDED,
++                                       FP_FINGER_STATUS_PRESENT);
++                  recoveries = 0;
++                  scanned = 0;
++                  has_retry_deadline = FALSE;
++                  reopen_budget = RESUME_REOPEN_ATTEMPTS;
++                  continue;
++                }
++              if (g_cancellable_is_cancelled (cancellable))
++                break;
 +              g_task_return_pointer (task, result, operation_result_free);
 +              result = NULL;
 +              goto out;
 +            }
 +          queue_finger_status (task, action, FP_FINGER_STATUS_NEEDED,
 +                               FP_FINGER_STATUS_PRESENT);
-+          retry_deadline = MIN (deadline, g_get_monotonic_time () +
-+                                         VERIFY_RETRY_SECONDS * G_USEC_PER_SEC);
++          has_retry_deadline = TRUE;
++          retry_deadline = g_get_monotonic_time () +
++                           VERIFY_RETRY_SECONDS * G_USEC_PER_SEC;
++          if (has_deadline)
++            retry_deadline = MIN (deadline, retry_deadline);
 +          continue;
 +        }
 +
@@ -394,7 +597,8 @@ new file mode 100644
 +          if (accepted == ENROLL_STAGES)
 +            {
 +              sil6250_engine_wait_lift (engine, 4000);
-+              if (g_cancellable_is_cancelled (cancellable) || g_get_monotonic_time () >= deadline)
++              if (g_cancellable_is_cancelled (cancellable) ||
++                  (has_deadline && g_get_monotonic_time () >= deadline))
 +                break;
 +              g_task_return_pointer (task, result, operation_result_free);
 +              result = NULL;
@@ -407,7 +611,7 @@ new file mode 100644
 +  if (g_cancellable_is_cancelled (cancellable))
 +    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
 +                             "SIL6250 scan cancelled");
-+  else if (scanned > 0 && g_get_monotonic_time () < deadline)
++  else if (scanned > 0 && (!has_deadline || g_get_monotonic_time () < deadline))
 +    {
 +      g_task_return_pointer (task, result, operation_result_free);
 +      result = NULL;
@@ -418,20 +622,62 @@ new file mode 100644
 +
 +out:
 +  operation_result_free (result);
-+  sil6250_engine_free (engine);
++  g_clear_pointer (&engine, sil6250_engine_free);
++  g_mutex_lock (&self->state_lock);
++  self->worker_active = FALSE;
++  g_clear_object (&self->scan_cancellable);
++  g_mutex_unlock (&self->state_lock);
++}
++
++static void
++on_device_cancelled (GCancellable *cancellable, gpointer user_data)
++{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) user_data;
++  g_autoptr(GCancellable) active = NULL;
++
++  (void) cancellable;
++  g_mutex_lock (&self->state_lock);
++  if (self->scan_cancellable != NULL)
++    active = g_object_ref (self->scan_cancellable);
++  g_cond_broadcast (&self->state_cond);
++  g_mutex_unlock (&self->state_lock);
++
++  if (active != NULL)
++    g_cancellable_cancel (active);
 +}
 +
 +static void
 +scan_done (GObject *source, GAsyncResult *async_result, gpointer user_data)
 +{
 +  FpDevice *device = FP_DEVICE (source);
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
 +  GTask *task = G_TASK (async_result);
 +  Operation *op = g_task_get_task_data (task);
 +  g_autoptr(GError) error = NULL;
 +  g_autoptr(GVariant) data = NULL;
 +  OperationResult *result = g_task_propagate_pointer (task, &error);
++  gboolean complete_suspend = FALSE;
 +
 +  (void) user_data;
++  if (op->cancel_handler_id != 0)
++    {
++      g_cancellable_disconnect (fpi_device_get_cancellable (device), op->cancel_handler_id);
++      op->cancel_handler_id = 0;
++    }
++
++  g_mutex_lock (&self->state_lock);
++  if (self->suspend_requested && !self->suspend_ack_sent)
++    {
++      self->suspend_ack_sent = TRUE;
++      complete_suspend = TRUE;
++    }
++  self->suspend_requested = FALSE;
++  self->suspend_ack_sent = FALSE;
++  g_mutex_unlock (&self->state_lock);
++
++  if (complete_suspend)
++    fpi_device_suspend_complete (device, NULL);
++
 +  if (fpi_device_action_is_cancelled (device) && error == NULL)
 +    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
 +                                 "SIL6250 scan cancelled");
@@ -540,7 +786,23 @@ new file mode 100644
 +        op->prints = prints;
 +    }
 +
-+  task = g_task_new (device, fpi_device_get_cancellable (device), scan_done, NULL);
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
++  GCancellable *device_cancellable = fpi_device_get_cancellable (device);
++
++  g_mutex_lock (&self->state_lock);
++  self->worker_active = TRUE;
++  self->suspend_requested = FALSE;
++  self->suspend_ack_sent = FALSE;
++  g_clear_object (&self->scan_cancellable);
++  self->scan_cancellable = g_cancellable_new ();
++  op->scan_cancellable = g_object_ref (self->scan_cancellable);
++  g_mutex_unlock (&self->state_lock);
++
++  op->cancel_handler_id = g_cancellable_connect (device_cancellable,
++                                                 G_CALLBACK (on_device_cancelled),
++                                                 self, NULL);
++
++  task = g_task_new (device, device_cancellable, scan_done, NULL);
 +  g_task_set_check_cancellable (task, FALSE);
 +  g_task_set_task_data (task, op, operation_free);
 +  fpi_device_report_finger_status_changes (device, FP_FINGER_STATUS_NEEDED,
@@ -600,6 +862,65 @@ new file mode 100644
 +  start_scan (device, OP_IDENTIFY);
 +}
 +
++static void
++dev_suspend (FpDevice *device)
++{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++  g_autoptr(GCancellable) active = NULL;
++
++  if (action != FPI_DEVICE_ACTION_VERIFY && action != FPI_DEVICE_ACTION_IDENTIFY)
++    {
++      fpi_device_suspend_complete (device,
++                                   fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
++      return;
++    }
++
++  g_mutex_lock (&self->state_lock);
++  if (!self->worker_active)
++    {
++      g_mutex_unlock (&self->state_lock);
++      /* Worker already closed the device handle and queued scan_done(). */
++      fpi_device_suspend_complete (device, NULL);
++      return;
++    }
++  self->suspend_gen++;
++  self->suspend_requested = TRUE;
++  self->suspend_ack_sent = FALSE;
++  if (self->scan_cancellable != NULL)
++    active = g_object_ref (self->scan_cancellable);
++  g_cond_broadcast (&self->state_cond);
++  g_mutex_unlock (&self->state_lock);
++
++  if (active != NULL)
++    g_cancellable_cancel (active);
++}
++
++static void
++dev_resume (FpDevice *device)
++{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
++
++  g_mutex_lock (&self->state_lock);
++  self->suspend_requested = FALSE;
++  self->suspend_ack_sent = FALSE;
++  g_cond_broadcast (&self->state_cond);
++  g_mutex_unlock (&self->state_lock);
++
++  fpi_device_resume_complete (device, NULL);
++}
++
++static void
++sil6250_finalize (GObject *object)
++{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) object;
++
++  g_clear_object (&self->scan_cancellable);
++  g_cond_clear (&self->state_cond);
++  g_mutex_clear (&self->state_lock);
++  G_OBJECT_CLASS (fpi_device_sil6250_parent_class)->finalize (object);
++}
++
 +static const FpIdEntry driver_ids[] = {
 +  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_MISC,
 +    .misc_name = "sil6250",
@@ -610,24 +931,32 @@ new file mode 100644
 +static void
 +fpi_device_sil6250_init (FpiDeviceSil6250 *self)
 +{
-+  (void) self;
++  g_mutex_init (&self->state_lock);
++  g_cond_init (&self->state_cond);
 +}
 +
 +static void
 +fpi_device_sil6250_class_init (FpiDeviceSil6250Class *klass)
 +{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
 +  FpDeviceClass *device_class = FP_DEVICE_CLASS (klass);
++
++  object_class->finalize = sil6250_finalize;
++
 +  device_class->id = FP_COMPONENT;
 +  device_class->full_name = "Silead SIL6250 Fingerprint Sensor";
 +  device_class->type = FP_DEVICE_TYPE_UDEV;
 +  device_class->id_table = driver_ids;
 +  device_class->scan_type = FP_SCAN_TYPE_PRESS;
 +  device_class->nr_enroll_stages = ENROLL_STAGES;
++  device_class->temp_hot_seconds = -1;
 +  device_class->open = dev_open;
 +  device_class->close = dev_close;
 +  device_class->enroll = dev_enroll;
 +  device_class->verify = dev_verify;
 +  device_class->identify = dev_identify;
++  device_class->suspend = dev_suspend;
++  device_class->resume = dev_resume;
 +  fpi_device_class_auto_initialize_features (device_class);
 +}
 diff --git a/libfprint/meson.build b/libfprint/meson.build
@@ -720,10 +1049,10 @@ index d218e04d..3e8df9af 100644
      'fpi-ssm',
 diff --git a/tests/test-sil6250.c b/tests/test-sil6250.c
 new file mode 100644
-index 00000000..34f565f3
+index 00000000..e0687fa4
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,961 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
@@ -751,6 +1080,7 @@ index 00000000..34f565f3
 +  gint scores[4];
 +  gfloat qualities[4];
 +  gboolean open_error;
++  gint open_failures_remaining;
 +  gboolean capture_error;
 +  guint stale_captures;
 +  guint transient_error_at;
@@ -760,6 +1090,9 @@ index 00000000..34f565f3
 +  Sil6250Cancelled cancelled;
 +  void *cancel_data;
 +  gboolean wait_control;
++  gboolean wait_control_once;
++  gint wait_control_count;
++  gboolean wait_lift_control;
 +  gboolean cancel_extract;
 +  guint match_gallery;
 +  GCancellable *cancellable;
@@ -775,6 +1108,11 @@ index 00000000..34f565f3
 +{
 +  g_assert_cmpstr (path, ==, "/dev/null");
 +  g_atomic_int_inc (&mock.opened);
++  if (mock.open_failures_remaining > 0)
++    {
++      mock.open_failures_remaining--;
++      return NULL;
++    }
 +  return mock.open_error ? NULL : &engine;
 +}
 +
@@ -807,7 +1145,8 @@ index 00000000..34f565f3
 +  (void) timeout_ms;
 +  g_assert_true (handle == &engine);
 +  g_assert_cmpuint (raw_len, ==, SIL6250_IMAGE_SIZE);
-+  if (mock.wait_control)
++  if (mock.wait_control || (mock.wait_control_once && index == 0) ||
++      (mock.wait_control_count > 0 && index < mock.wait_control_count))
 +    {
 +      while (!mock.cancelled (mock.cancel_data))
 +        g_usleep (1000);
@@ -834,6 +1173,12 @@ index 00000000..34f565f3
 +  (void) timeout_ms;
 +  g_assert_true (handle == &engine);
 +  g_atomic_int_inc (&mock.lifts);
++  if (mock.wait_lift_control)
++    {
++      while (!mock.cancelled (mock.cancel_data))
++        g_usleep (1000);
++      return false;
++    }
 +  return !mock.lift_error;
 +}
 +
@@ -1142,13 +1487,13 @@ index 00000000..34f565f3
 +  mock.capture_error = TRUE;
 +  g_assert_false (verify (fixture, &match, &error));
 +  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
-+  g_assert_cmpint (mock.freed, ==, 1);
++  g_assert_cmpint (mock.freed, ==, 6);
 +  g_clear_error (&error);
 +  mock.capture_error = FALSE;
 +  g_assert_true (verify (fixture, &match, &error));
 +  g_assert_no_error (error);
 +  g_assert_true (match);
-+  g_assert_cmpint (mock.freed, ==, 2);
++  g_assert_cmpint (mock.freed, ==, 7);
 +}
 +
 +static void
@@ -1296,6 +1641,344 @@ index 00000000..34f565f3
 +  g_assert_cmpint (mock.freed, ==, 1);
 +}
 +
++typedef struct
++{
++  GMainLoop *loop;
++  gboolean   done;
++  gboolean   ok;
++  gboolean   match;
++  GError    *error;
++} AsyncVerifyState;
++
++static void
++on_async_verify_done (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++  AsyncVerifyState *st = user_data;
++  st->ok = fp_device_verify_finish (FP_DEVICE (source), res, &st->match, NULL, &st->error);
++  st->done = TRUE;
++  g_main_loop_quit (st->loop);
++}
++
++static void
++test_verify_suspend_resume (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  AsyncVerifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.wait_control_once = TRUE;
++  fp_device_verify (fixture->device, fixture->print, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_verify_done, &st);
++
++  /* Wait until the worker has opened the sensor and entered capture. */
++  while (g_atomic_int_get (&mock.captures) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  /* Suspend must succeed cleanly and close the device handle. */
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_false (st.done);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  /* Resume must succeed cleanly, reopen the sensor, and match the next scan. */
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_true (st.ok);
++  g_assert_no_error (st.error);
++  g_assert_true (st.match);
++  g_assert_cmpint (g_atomic_int_get (&mock.opened), ==, 2);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 2);
++  g_assert_cmpint (fp_device_get_temperature (fixture->device), ==, FP_TEMPERATURE_COLD);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++static void
++test_verify_suspend_cancel (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  AsyncVerifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.wait_control = TRUE;
++  fp_device_verify (fixture->device, fixture->print, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_verify_done, &st);
++
++  while (g_atomic_int_get (&mock.captures) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  /* Cancel while parked in suspend: must wake worker and finish without deadlock. */
++  g_cancellable_cancel (fixture->cancellable);
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_false (st.ok);
++  g_assert_error (st.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++static void
++test_verify_multi_suspend_resume (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  AsyncVerifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.wait_control_count = 3;
++  fp_device_verify (fixture->device, fixture->print, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_verify_done, &st);
++
++  for (gint cycle = 1; cycle <= 3; cycle++)
++    {
++      while (g_atomic_int_get (&mock.captures) < cycle)
++        {
++          g_main_context_iteration (NULL, FALSE);
++          g_usleep (1000);
++        }
++      g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++      g_assert_no_error (error);
++      g_assert_false (st.done);
++      g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, cycle);
++
++      g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++      g_assert_no_error (error);
++    }
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_true (st.ok);
++  g_assert_no_error (st.error);
++  g_assert_true (st.match);
++  g_assert_cmpint (g_atomic_int_get (&mock.opened), ==, 4);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 4);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++static void
++test_verify_suspend_wait_lift (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  AsyncVerifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.scores[0] = 0;
++  mock.wait_lift_control = TRUE;
++  fp_device_verify (fixture->device, fixture->print, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_verify_done, &st);
++
++  while (g_atomic_int_get (&mock.lifts) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_false (st.done);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  mock.wait_lift_control = FALSE;
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_true (st.ok);
++  g_assert_no_error (st.error);
++  g_assert_true (st.match);
++  g_assert_cmpint (g_atomic_int_get (&mock.opened), ==, 2);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 2);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++static void
++test_verify_suspend_reopen_retry (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  AsyncVerifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.wait_control_once = TRUE;
++  fp_device_verify (fixture->device, fixture->print, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_verify_done, &st);
++
++  while (g_atomic_int_get (&mock.captures) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  /* Simulate the sensor taking 3 attempts to become ready after wake. */
++  mock.open_failures_remaining = 3;
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_true (st.ok);
++  g_assert_no_error (st.error);
++  g_assert_true (st.match);
++  g_assert_cmpint (g_atomic_int_get (&mock.opened), ==, 5);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 2);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++typedef struct
++{
++  GMainLoop *loop;
++  gboolean   done;
++  gboolean   ok;
++  FpPrint   *match;
++  GError    *error;
++} AsyncIdentifyState;
++
++static void
++on_async_identify_done (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++  AsyncIdentifyState *st = user_data;
++  st->ok = fp_device_identify_finish (FP_DEVICE (source), res, &st->match, NULL, &st->error);
++  st->done = TRUE;
++  g_main_loop_quit (st->loop);
++}
++
++static void
++test_identify_suspend_resume (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) second = make_print (fixture->device, 2);
++  g_autoptr(GError) error = NULL;
++  AsyncIdentifyState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.match_gallery = 2;
++  mock.wait_control_once = TRUE;
++  g_ptr_array_add (prints, fixture->print);
++  g_ptr_array_add (prints, second);
++
++  fp_device_identify (fixture->device, prints, fixture->cancellable,
++                      NULL, NULL, NULL, on_async_identify_done, &st);
++
++  while (g_atomic_int_get (&mock.captures) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_false (st.done);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_true (st.ok);
++  g_assert_no_error (st.error);
++  g_assert_true (st.match == second);
++  g_assert_cmpint (g_atomic_int_get (&mock.opened), ==, 2);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 2);
++
++  g_clear_object (&st.match);
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
++typedef struct
++{
++  GMainLoop *loop;
++  gboolean   done;
++  FpPrint   *print;
++  GError    *error;
++} AsyncEnrollState;
++
++static void
++on_async_enroll_done (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++  AsyncEnrollState *st = user_data;
++  st->print = fp_device_enroll_finish (FP_DEVICE (source), res, &st->error);
++  st->done = TRUE;
++  g_main_loop_quit (st->loop);
++}
++
++static void
++test_enroll_suspend (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
++  g_autoptr(GError) error = NULL;
++  AsyncEnrollState st = { .loop = g_main_loop_new (NULL, FALSE) };
++  (void) data;
++
++  mock.wait_control = TRUE;
++  fp_device_enroll (fixture->device, template, fixture->cancellable,
++                    NULL, NULL, NULL, on_async_enroll_done, &st);
++
++  while (g_atomic_int_get (&mock.captures) == 0)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++
++  g_assert_false (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++  g_clear_error (&error);
++
++  if (!st.done)
++    g_main_loop_run (st.loop);
++
++  g_assert_true (st.done);
++  g_assert_null (st.print);
++  g_assert_error (st.error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  g_assert_true (fp_device_resume_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  g_clear_error (&st.error);
++  g_main_loop_unref (st.loop);
++}
++
 +int
 +main (int argc, char **argv)
 +{
@@ -1317,10 +2000,17 @@ index 00000000..34f565f3
 +  ADD_TEST ("verify/cancel-match", test_cancelled_match);
 +  ADD_TEST ("verify/cancel-waiting", test_cancel_waiting);
 +  ADD_TEST ("verify/cancel-capture", test_cancel_capture);
++  ADD_TEST ("verify/suspend-resume", test_verify_suspend_resume);
++  ADD_TEST ("verify/suspend-cancel", test_verify_suspend_cancel);
++  ADD_TEST ("verify/multi-suspend-resume", test_verify_multi_suspend_resume);
++  ADD_TEST ("verify/suspend-wait-lift", test_verify_suspend_wait_lift);
++  ADD_TEST ("verify/suspend-reopen-retry", test_verify_suspend_reopen_retry);
 +  ADD_TEST ("identify/empty", test_empty_identify);
 +  ADD_TEST ("identify/gallery-index", test_identify_gallery_index);
++  ADD_TEST ("identify/suspend-resume", test_identify_suspend_resume);
 +  ADD_TEST ("enroll/complete", test_enroll);
 +  ADD_TEST ("enroll/cancel", test_cancel_enroll);
++  ADD_TEST ("enroll/suspend", test_enroll_suspend);
 +#undef ADD_TEST
 +  return g_test_run ();
 +}
