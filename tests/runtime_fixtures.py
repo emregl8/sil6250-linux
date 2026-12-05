@@ -17,7 +17,7 @@ def build_library(directory, name, defect=None):
         path.write_bytes(b'not an ELF library')
         return
     source = '#include <stdio.h>\nint fixture(void) { return puts("fixture"); }\n'
-    flags = []
+    flags = ['-Wl,-z,relro,-z,now,-z,noexecstack']
     soname = LIBRARIES[name]
     if defect == 'soname':
         soname = 'libwrong.so.99'
@@ -29,6 +29,12 @@ def build_library(directory, name, defect=None):
     elif defect == 'sanitizer-symbol':
         source = ('extern void __ubsan_handle_fixture(void);\n'
                   'int fixture(void) { __ubsan_handle_fixture(); return 0; }\n')
+    elif defect == 'partial-relro':
+        flags = ['-Wl,-z,relro,-z,lazy,-z,noexecstack']
+    elif defect == 'no-relro':
+        flags = ['-Wl,-z,norelro,-z,now,-z,noexecstack']
+    elif defect == 'execstack':
+        flags = ['-Wl,-z,relro,-z,now,-z,execstack']
     elif defect == 'elf32':
         source = 'int fixture(void) { return 0; }\n'
         flags += ['-m32', '-nostdlib']

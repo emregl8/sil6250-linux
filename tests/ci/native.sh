@@ -51,7 +51,7 @@ case "$ID" in
     *) echo "Unsupported CI distribution: $ID" >&2; exit 1 ;;
 esac
 
-logged sanitizer-setup meson configure "$BUILD_ROOT/meson" -Db_sanitize=address,undefined -Db_lundef=false
+logged sanitizer-setup meson configure "$BUILD_ROOT/meson" -Db_sanitize=address,undefined -Db_lundef=false '-Dc_args=[]'
 logged sanitizer-build meson compile -C "$BUILD_ROOT/meson"
 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
     logged sanitizer-tests meson test -C "$BUILD_ROOT/meson" --suite unit-tests --print-errorlogs

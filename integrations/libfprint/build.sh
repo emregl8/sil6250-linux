@@ -39,8 +39,17 @@ make -C "$repo/sil6250-ffi" check install PREFIX="$prefix" \
     CARGO_TARGET_DIR="$build_root/rust" CARGO="${CARGO:-cargo}"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+buildtype="${LIBFPRINT_BUILDTYPE:-release}"
+c_args=(-fstack-protector-strong)
+case "$buildtype" in
+    debug|plain) ;;
+    *) c_args+=(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2) ;;
+esac
+c_link_args='-Wl,-z,relro,-z,now,-z,noexecstack'
 setup_args=(setup "$meson_build" "$source_dir" --prefix="$prefix"
-    --libdir=lib --buildtype="${LIBFPRINT_BUILDTYPE:-release}"
+    --libdir=lib --buildtype="$buildtype"
+    "-Dc_args=${c_args[*]}"
+    "-Dc_link_args=$c_link_args"
     -Ddrivers="${LIBFPRINT_DRIVERS:-default,sil6250}"
     -Dintrospection=false -Ddoc=false -Dinstalled-tests=false
     -Dudev_rules=disabled -Dudev_hwdb=disabled)

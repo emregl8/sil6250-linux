@@ -44,6 +44,18 @@ def main():
         symbols = subprocess.check_output(['readelf', '--dyn-syms', '--wide', str(path)], text=True)
         if re.search(r'\b__(?:asan|ubsan|tsan|lsan|sanitizer)_', symbols):
             raise RuntimeError('Sanitizer symbols in production library: ' + name)
+        headers = subprocess.check_output(['readelf', '-lW', str(path)], text=True)
+        if not re.search(r'^\s*GNU_RELRO\b', headers, re.MULTILINE):
+            raise RuntimeError('Missing GNU_RELRO hardening: ' + name)
+        if not re.search(r'\(BIND_NOW\)|\(FLAGS\).*\bBIND_NOW\b|\(FLAGS_1\).*\bNOW\b', dynamic):
+            raise RuntimeError('Missing Full RELRO (BIND_NOW) hardening: ' + name)
+        stack = re.search(
+            r'^\s*GNU_STACK\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+?)\s+(?:0x)?[0-9a-fA-F]+\s*$',
+            headers,
+            re.MULTILINE,
+        )
+        if not stack or 'E' in stack.group(1):
+            raise RuntimeError('Executable or missing GNU_STACK header: ' + name)
         print(name + ': runtime checks passed')
 
 

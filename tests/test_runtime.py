@@ -21,7 +21,9 @@ class RuntimeTests(unittest.TestCase):
 
     def build(self, name, soname, *flags):
         subprocess.run(['cc', '-shared', '-fPIC', str(self.source),
-                        '-Wl,-soname,' + soname, *flags, '-o', str(self.root / name)],
+                        '-Wl,-soname,' + soname,
+                        '-Wl,-z,relro,-z,now,-z,noexecstack',
+                        *flags, '-o', str(self.root / name)],
                        check=True, capture_output=True)
 
     def check(self):
@@ -78,6 +80,19 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(defect=defect):
                 build_library(self.root, 'libsil6250_ffi.so.0', defect)
                 self.assertNotEqual(self.check().returncode, 0)
+
+    def test_missing_elf_hardening_is_rejected(self):
+        expected = {
+            'partial-relro': 'Full RELRO',
+            'no-relro': 'GNU_RELRO',
+            'execstack': 'GNU_STACK',
+        }
+        for defect, message in expected.items():
+            with self.subTest(defect=defect):
+                build_library(self.root, 'libsil6250_ffi.so.0', defect)
+                result = self.check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_foreign_pair_requires_explicit_reference(self):
         for name in ['libfprint-2.so.2.0.0', 'libsil6250_ffi.so.0']:
