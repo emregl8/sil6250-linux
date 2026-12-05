@@ -126,8 +126,11 @@ secure_boot_enabled() {
     mokutil --sb-state 2>/dev/null | grep -qi enabled
     return
   fi
-  local var last
-  var="$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)" || return 1
+  local var="" last
+  for var in /sys/firmware/efi/efivars/SecureBoot-*; do
+    [ -e "$var" ] || return 1
+    break
+  done
   [ -n "$var" ] || return 1
   last="$(od -An -tu1 "$var" 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' | tail -1)"
   [ "$last" = "1" ]

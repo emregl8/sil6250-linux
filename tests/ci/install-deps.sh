@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $(id -u) == 0 ]] || { echo 'Install test dependencies inside the CI container as root.' >&2; exit 1; }
 mode=${1:-native}
 case "$mode" in native|kernel|all) ;; *) echo 'Usage: install-deps.sh [native|kernel|all]' >&2; exit 1 ;; esac
+# shellcheck source=/dev/null
 source /etc/os-release
 
 case "$ID" in

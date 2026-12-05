@@ -40,6 +40,7 @@ if [[ -z ${FPRINTD:-} ]]; then
 fi
 logged permissions tests/run_permissions.sh
 
+# shellcheck source=/dev/null
 source /etc/os-release
 case "$ID" in
     debian|ubuntu)
