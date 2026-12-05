@@ -33,7 +33,7 @@ for index in "${!headers[@]}"; do
     regression="$work/test-$index"
     mkdir -- "$regression"
     cp -- "$repo/tests/kernel/Makefile" "$repo/tests/kernel/irq_startup_test.c" \
-        "$repo/tests/kernel/lifetime_test.c" "$regression/"
+        "$repo/tests/kernel/lifetime_test.c" "$repo/tests/kernel/pm_test.c" "$regression/"
     make -C "$regression" KDIR="$directory" SIL6250_KERNEL_DIR="$repo/kernel" -j2 \
         2>&1 | tee "$logs/regression-build-$index.log"
 done

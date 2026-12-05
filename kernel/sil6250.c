@@ -27,6 +27,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -59,6 +60,7 @@ struct sil6250 {
 	atomic_t users;
 	wait_queue_head_t users_wait;
 	struct mutex lifecycle_lock;
+	unsigned int open_count;
 	bool removing;
 
 	struct miscdevice misc;
@@ -251,12 +253,18 @@ static long sil6250_wait_irq(struct sil6250 *s, u32 timeout_ms)
 		WRITE_ONCE(s->irq_masked, false);
 		enable_irq(s->irq);
 	}
-	jl = wait_for_completion_timeout(&s->rx_irq,
-					 msecs_to_jiffies(timeout_ms));
+	jl = wait_for_completion_interruptible_timeout(&s->rx_irq,
+						       msecs_to_jiffies(timeout_ms));
+	if (jl == -ERESTARTSYS && !READ_ONCE(s->irq_masked)) {
+		disable_irq(s->irq);
+		WRITE_ONCE(s->irq_masked, true);
+	}
 	mutex_unlock(&s->irq_lock);
 
 	if (READ_ONCE(s->removing))
 		return -ENODEV;
+	if (jl < 0)
+		return jl;
 	return jl > 0 ? 0 : -ETIMEDOUT;
 }
 
@@ -277,6 +285,7 @@ static int sil6250_open(struct inode *inode, struct file *file)
 		mutex_unlock(&s->lifecycle_lock);
 		return -ENODEV;
 	}
+	s->open_count++;
 	atomic_inc(&s->users);
 	file->private_data = s;
 	mutex_unlock(&s->lifecycle_lock);
@@ -286,6 +295,28 @@ static int sil6250_open(struct inode *inode, struct file *file)
 static int sil6250_release(struct inode *inode, struct file *file)
 {
 	struct sil6250 *s = sil6250_from_file(file);
+	bool quiesce;
+
+	mutex_lock(&s->lifecycle_lock);
+	quiesce = s->open_count > 0 && --s->open_count == 0;
+	mutex_unlock(&s->lifecycle_lock);
+
+	if (quiesce) {
+		mutex_lock(&s->irq_lock);
+		mutex_lock(&s->lifecycle_lock);
+		if (s->open_count == 0 && !s->removing) {
+			if (s->irq > 0 && !READ_ONCE(s->irq_masked)) {
+				disable_irq(s->irq);
+				WRITE_ONCE(s->irq_masked, true);
+			}
+			if (s->gpio_write_done)
+				gpiod_set_value_cansleep(s->gpio_write_done, 0);
+			if (s->gpio_read_done)
+				gpiod_set_value_cansleep(s->gpio_read_done, 0);
+		}
+		mutex_unlock(&s->lifecycle_lock);
+		mutex_unlock(&s->irq_lock);
+	}
 
 	mutex_lock(&s->lifecycle_lock);
 	if (atomic_dec_and_test(&s->users))
@@ -327,6 +358,8 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 		if (copy_from_user(&w, uarg, sizeof(w)))
 			return -EFAULT;
+		if (w._pad)
+			return -EINVAL;
 		return sil6250_wait_irq(s, w.timeout_ms);
 	}
 	case SIL6250_GET_WINDOW_SIZE: {
@@ -395,6 +428,11 @@ static int sil6250_probe(struct platform_device *pdev)
 	}
 	s->window_phys = res->start;
 	s->window_size = resource_size(res);
+	if (!s->window_size || s->window_size > U32_MAX) {
+		dev_err(&pdev->dev, "invalid mailbox MMIO window size %pa\n",
+			&s->window_size);
+		return -EINVAL;
+	}
 	s->window = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(s->window))
 		return PTR_ERR(s->window);
@@ -456,6 +494,45 @@ static void sil6250_remove(struct platform_device *pdev)
 	mutex_unlock(&s->lifecycle_lock);
 }
 
+static int sil6250_pm_suspend(struct device *dev)
+{
+	struct sil6250 *s = dev_get_drvdata(dev);
+
+	mutex_lock(&s->irq_lock);
+	if (!READ_ONCE(s->removing)) {
+		if (s->irq > 0 && !READ_ONCE(s->irq_masked)) {
+			disable_irq(s->irq);
+			WRITE_ONCE(s->irq_masked, true);
+		}
+		if (s->gpio_write_done)
+			gpiod_set_value_cansleep(s->gpio_write_done, 0);
+		if (s->gpio_read_done)
+			gpiod_set_value_cansleep(s->gpio_read_done, 0);
+	}
+	mutex_unlock(&s->irq_lock);
+	return 0;
+}
+
+static int sil6250_pm_resume(struct device *dev)
+{
+	struct sil6250 *s = dev_get_drvdata(dev);
+
+	mutex_lock(&s->irq_lock);
+	if (!READ_ONCE(s->removing)) {
+		/* Match probe / Windows SPBDevicePrepareHardware quiescent bring-up. */
+		if (s->gpio_write_done)
+			gpiod_set_value_cansleep(s->gpio_write_done, 0);
+		if (s->gpio_read_done)
+			gpiod_set_value_cansleep(s->gpio_read_done, 0);
+		msleep(5);
+	}
+	mutex_unlock(&s->irq_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sil6250_pm_ops,
+				sil6250_pm_suspend, sil6250_pm_resume);
+
 static const struct acpi_device_id sil6250_acpi_ids[] = {
 	{ "SIL6250", 0 },
 	{ }
@@ -466,6 +543,7 @@ static struct platform_driver sil6250_driver = {
 	.driver = {
 		.name = SIL6250_DRV_NAME,
 		.acpi_match_table = sil6250_acpi_ids,
+		.pm = pm_sleep_ptr(&sil6250_pm_ops),
 	},
 	.probe = sil6250_probe,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)

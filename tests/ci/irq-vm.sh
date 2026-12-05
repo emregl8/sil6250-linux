@@ -18,10 +18,11 @@ mkdir -p -- "$logs"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -- "$work/positive" "$work/mutation" "$work/include" \
-    "$work/close-mutation" "$work/remove-mutation"
+    "$work/close-mutation" "$work/remove-mutation" \
+    "$work/pm-mutation" "$work/release-mutation"
 for name in positive mutation; do
     cp -- "$repo/tests/kernel/Makefile" "$repo/tests/kernel/irq_startup_test.c" \
-        "$repo/tests/kernel/lifetime_test.c" "$work/$name/"
+        "$repo/tests/kernel/lifetime_test.c" "$repo/tests/kernel/pm_test.c" "$work/$name/"
 done
 cp -- "$repo/kernel/sil6250.c" "$repo/kernel/sil6250_uapi.h" \
     "$repo/kernel/sil6250_irq.h" "$work/include/"
@@ -30,10 +31,10 @@ make -C "$work/positive" KDIR="$headers" SIL6250_KERNEL_DIR="$work/include" -j2 
 sed -i 's/IRQF_ONESHOT | IRQF_NO_AUTOEN/IRQF_ONESHOT/' "$work/include/sil6250_irq.h"
 make -C "$work/mutation" KDIR="$headers" SIL6250_KERNEL_DIR="$work/include" -j2 \
     2>&1 | tee "$logs/mutation-build.log"
-for name in close-mutation remove-mutation; do
+for name in close-mutation remove-mutation pm-mutation release-mutation; do
     mkdir -- "$work/$name/include"
     cp -- "$repo/tests/kernel/Makefile" "$repo/tests/kernel/lifetime_test.c" \
-        "$repo/tests/kernel/irq_startup_test.c" "$work/$name/"
+        "$repo/tests/kernel/irq_startup_test.c" "$repo/tests/kernel/pm_test.c" "$work/$name/"
     cp -- "$repo/kernel/sil6250.c" "$repo/kernel/sil6250_uapi.h" \
         "$repo/kernel/sil6250_irq.h" "$work/$name/include/"
 done
@@ -57,6 +58,22 @@ mutations = {
         '\tmutex_unlock(&s->lifecycle_lock);',
         '\twait_event(s->users_wait, atomic_read(&s->users) == 0);',
     ),
+    'pm-mutation': (
+        '\tif (!READ_ONCE(s->removing)) {\n'
+        '\t\tif (s->irq > 0 && !READ_ONCE(s->irq_masked)) {\n'
+        '\t\t\tdisable_irq(s->irq);\n'
+        '\t\t\tWRITE_ONCE(s->irq_masked, true);\n'
+        '\t\t}',
+        '\tif (!READ_ONCE(s->removing)) {',
+    ),
+    'release-mutation': (
+        '\t\tif (s->open_count == 0 && !s->removing) {\n'
+        '\t\t\tif (s->irq > 0 && !READ_ONCE(s->irq_masked)) {\n'
+        '\t\t\t\tdisable_irq(s->irq);\n'
+        '\t\t\t\tWRITE_ONCE(s->irq_masked, true);\n'
+        '\t\t\t}',
+        '\t\tif (s->open_count == 0 && !s->removing) {',
+    ),
 }
 for name, (old, new) in mutations.items():
     source = root / name / 'include' / 'sil6250.c'
@@ -65,7 +82,7 @@ for name, (old, new) in mutations.items():
         raise SystemExit(f'{name}: expected exactly one target')
     source.write_text(contents.replace(old, new))
 PY
-for name in close-mutation remove-mutation; do
+for name in close-mutation remove-mutation pm-mutation release-mutation; do
     make -C "$work/$name" KDIR="$headers" \
         SIL6250_KERNEL_DIR="$work/$name/include" -j2 \
         2>&1 | tee "$logs/$name-build.log"
@@ -79,6 +96,9 @@ cp -- "$work/mutation/irq_startup_test.ko" "$root/mutation.ko"
 cp -- "$work/positive/lifetime_test.ko" "$root/lifetime.ko"
 cp -- "$work/close-mutation/lifetime_test.ko" "$root/close-mutation.ko"
 cp -- "$work/remove-mutation/lifetime_test.ko" "$root/remove-mutation.ko"
+cp -- "$work/positive/pm_test.ko" "$root/pm.ko"
+cp -- "$work/pm-mutation/pm_test.ko" "$root/pm-mutation.ko"
+cp -- "$work/release-mutation/pm_test.ko" "$root/release-mutation.ko"
 cat > "$root/init" <<'INIT'
 #!/bin/sh
 /bin/busybox --install -s /bin
@@ -87,11 +107,12 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 if ! insmod /positive.ko || ! rmmod irq_startup_test || \
-   ! insmod /lifetime.ko || ! rmmod lifetime_test; then
+   ! insmod /lifetime.ko || ! rmmod lifetime_test || \
+   ! insmod /pm.ko || ! rmmod pm_test; then
     echo SIL6250_KERNEL_VM_FAIL
     poweroff -f
 fi
-for module in /mutation.ko /close-mutation.ko /remove-mutation.ko; do
+for module in /mutation.ko /close-mutation.ko /remove-mutation.ko /pm-mutation.ko /release-mutation.ko; do
     if ! dmesg -c >/dev/null; then
         echo SIL6250_KERNEL_VM_FAIL
         poweroff -f
@@ -99,6 +120,7 @@ for module in /mutation.ko /close-mutation.ko /remove-mutation.ko; do
     if insmod "$module"; then
         case "$module" in
             /mutation.ko) rmmod irq_startup_test ;;
+            /pm-mutation.ko|/release-mutation.ko) rmmod pm_test ;;
             *) rmmod lifetime_test ;;
         esac
         echo SIL6250_KERNEL_VM_FAIL
@@ -106,6 +128,7 @@ for module in /mutation.ko /close-mutation.ko /remove-mutation.ko; do
     fi
     case "$module" in
         /mutation.ko) pattern='sil6250_irq_test: failed: -71' ;;
+        /pm-mutation.ko|/release-mutation.ko) pattern='sil6250_pm_test: failed: -71' ;;
         *) pattern='sil6250_lifetime_test: failed: -71' ;;
     esac
     if ! dmesg | grep -q "$pattern"; then
@@ -117,6 +140,7 @@ echo SIL6250_KERNEL_VM_PASS
 poweroff -f
 INIT
 chmod 0755 "$root/init"
+# shellcheck disable=SC2016
 fakeroot bash -c '
     set -euo pipefail
     cd -- "$1"
@@ -129,7 +153,7 @@ timeout 180 qemu-system-x86_64 -no-user-config -nodefaults \
     -display none -serial stdio -monitor none -net none -no-reboot \
     -kernel "$kernel_image" -initrd "$work/initramfs.gz" \
     -append 'console=ttyS0 rdinit=/init panic=-1 oops=panic' \
-    2>&1 | tee "$logs/serial.log"
+    </dev/null 2>&1 | tee "$logs/serial.log"
 grep -q '^SIL6250_KERNEL_VM_PASS' "$logs/serial.log"
 if grep -q 'SIL6250_KERNEL_VM_FAIL\|Kernel panic\|BUG:\|WARNING:' "$logs/serial.log"; then
     exit 1
