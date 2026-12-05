@@ -2,7 +2,7 @@
 //! NCC-based frame matcher for the SIL6250 64×80 sensor.
 
 use crate::engine::IMG_SIZE;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const PM_W: usize = 64;
 pub const PM_H: usize = 80;
@@ -22,8 +22,8 @@ impl Drop for Frame {
 impl Frame {
     /// Destripe and locally normalize a raw 8-bit frame.
     pub fn from_raw(raw: &[u8; IMG_SIZE]) -> Self {
-        let mut tmp = [0f32; PM_N];
-        let mut ds = [0f32; PM_N];
+        let mut tmp = Zeroizing::new([0f32; PM_N]);
+        let mut ds = Zeroizing::new([0f32; PM_N]);
 
         // Per-column mean subtraction (removes vertical-coherent fixed-pattern noise).
         for x in 0..PM_W {
@@ -55,7 +55,7 @@ const LN_R: usize = 6;
 
 fn box_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], r: usize) {
     let inv = 1.0f32 / (2 * r + 1) as f32;
-    let mut tmp = [0f32; PM_N];
+    let mut tmp = Zeroizing::new([0f32; PM_N]);
 
     // Along y (axis 0).
     for x in 0..PM_W {
@@ -87,10 +87,10 @@ fn box_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], r: usize) {
 }
 
 fn local_normalize(inp: &[f32; PM_N], out: &mut [f32; PM_N]) {
-    let mut mean = [0f32; PM_N];
-    let mut cen = [0f32; PM_N];
-    let mut sq = [0f32; PM_N];
-    let mut var = [0f32; PM_N];
+    let mut mean = Zeroizing::new([0f32; PM_N]);
+    let mut cen = Zeroizing::new([0f32; PM_N]);
+    let mut sq = Zeroizing::new([0f32; PM_N]);
+    let mut var = Zeroizing::new([0f32; PM_N]);
 
     box_blur(inp, &mut mean, LN_R);
     for i in 0..PM_N {

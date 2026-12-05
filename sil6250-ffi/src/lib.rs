@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 use std::ffi::{c_char, c_void, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -14,41 +15,49 @@ const MAX_GALLERY_BYTES: usize = 2 * 1024 * 1024;
 struct Gallery(Vec<Features>);
 struct Probe(Features);
 
+fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
 fn parse_psk_mode(value: Option<&str>) -> Option<PskMode> {
     value.map_or(Some(PskMode::default()), |mode| mode.parse().ok())
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_engine_new(path: *const c_char) -> *mut Engine {
-    if path.is_null() {
-        return ptr::null_mut();
-    }
-    let Ok(path) = CStr::from_ptr(path).to_str() else {
-        return ptr::null_mut();
-    };
-    let mode = match std::env::var("SIL6250_PSK_MODE") {
-        Ok(value) => parse_psk_mode(Some(&value)),
-        Err(std::env::VarError::NotPresent) => parse_psk_mode(None),
-        Err(std::env::VarError::NotUnicode(_)) => None,
-    };
-    let Some(mode) = mode else {
-        return ptr::null_mut();
-    };
-    let Ok(mut engine) = Engine::open(path) else {
-        return ptr::null_mut();
-    };
-    if engine.set_key(Some("shiba")).is_err() {
-        return ptr::null_mut();
-    }
-    engine.set_psk_mode(mode);
-    Box::into_raw(Box::new(engine))
+    ffi_guard(ptr::null_mut(), || {
+        if path.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(path) = CStr::from_ptr(path).to_str() else {
+            return ptr::null_mut();
+        };
+        let mode = match std::env::var("SIL6250_PSK_MODE") {
+            Ok(value) => parse_psk_mode(Some(&value)),
+            Err(std::env::VarError::NotPresent) => parse_psk_mode(None),
+            Err(std::env::VarError::NotUnicode(_)) => None,
+        };
+        let Some(mode) = mode else {
+            return ptr::null_mut();
+        };
+        let Ok(mut engine) = Engine::open(path) else {
+            return ptr::null_mut();
+        };
+        if engine.set_key(Some("shiba")).is_err() {
+            return ptr::null_mut();
+        }
+        engine.set_psk_mode(mode);
+        Box::into_raw(Box::new(engine))
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_engine_free(engine: *mut Engine) {
-    if !engine.is_null() {
-        drop(Box::from_raw(engine));
-    }
+    ffi_guard((), || {
+        if !engine.is_null() {
+            drop(Box::from_raw(engine));
+        }
+    });
 }
 
 type Cancelled = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -60,16 +69,18 @@ unsafe extern "C" fn sil6250_engine_set_control(
     cancelled: Option<Cancelled>,
     user_data: *mut c_void,
 ) -> bool {
-    if engine.is_null() || timeout_ms == 0 {
-        return false;
-    }
-    let address = user_data as usize;
-    let control = sil6250::control::OperationControl::new(
-        Duration::from_millis(timeout_ms as u64),
-        move || cancelled.is_some_and(|callback| callback(address as *mut c_void) != 0),
-    );
-    (*engine).set_control(control);
-    true
+    ffi_guard(false, || {
+        if engine.is_null() || timeout_ms == 0 {
+            return false;
+        }
+        let address = user_data as usize;
+        let control = sil6250::control::OperationControl::new(
+            Duration::from_millis(timeout_ms as u64),
+            move || cancelled.is_some_and(|callback| callback(address as *mut c_void) != 0),
+        );
+        (*engine).set_control(control);
+        true
+    })
 }
 
 #[no_mangle]
@@ -79,24 +90,28 @@ unsafe extern "C" fn sil6250_engine_capture(
     raw: *mut u8,
     raw_len: usize,
 ) -> i32 {
-    if engine.is_null() || raw.is_null() || raw_len != IMG_SIZE {
-        return -1;
-    }
-    match (*engine).capture_frame(timeout_ms) {
-        Ok(frame) => {
-            let frame = Zeroizing::new(frame);
-            ptr::copy_nonoverlapping(frame.as_ptr(), raw, IMG_SIZE);
-            1
+    ffi_guard(-1, || {
+        if engine.is_null() || raw.is_null() || raw_len != IMG_SIZE {
+            return -1;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => 0,
-        Err(e) if e.raw_os_error() == Some(libc::ESTALE) => -2,
-        Err(_) => -1,
-    }
+        match (*engine).capture_frame(timeout_ms) {
+            Ok(frame) => {
+                let frame = Zeroizing::new(frame);
+                ptr::copy_nonoverlapping(frame.as_ptr(), raw, IMG_SIZE);
+                1
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => 0,
+            Err(e) if e.raw_os_error() == Some(libc::ESTALE) => -2,
+            Err(_) => -1,
+        }
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_engine_wait_lift(engine: *mut Engine, timeout_ms: u32) -> bool {
-    !engine.is_null() && (*engine).wait_finger_up(timeout_ms)
+    ffi_guard(false, || {
+        !engine.is_null() && (*engine).wait_finger_up(timeout_ms)
+    })
 }
 
 fn frame_from_slice(raw: &[u8]) -> Option<Frame> {
@@ -106,12 +121,14 @@ fn frame_from_slice(raw: &[u8]) -> Option<Frame> {
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_frame_quality(raw: *const u8, raw_len: usize) -> f32 {
-    if raw.is_null() || raw_len != IMG_SIZE {
-        return -1.0;
-    }
-    frame_from_slice(std::slice::from_raw_parts(raw, raw_len))
-        .map(|frame| frame.quality())
-        .unwrap_or(-1.0)
+    ffi_guard(-1.0, || {
+        if raw.is_null() || raw_len != IMG_SIZE {
+            return -1.0;
+        }
+        frame_from_slice(std::slice::from_raw_parts(raw, raw_len))
+            .map(|frame| frame.quality())
+            .unwrap_or(-1.0)
+    })
 }
 
 #[no_mangle]
@@ -120,16 +137,19 @@ unsafe extern "C" fn sil6250_frame_ncc(
     reference: *const u8,
     raw_len: usize,
 ) -> f32 {
-    if raw.is_null() || reference.is_null() || raw_len != IMG_SIZE {
-        return -1.0;
-    }
-    let Some(probe) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
-        return -1.0;
-    };
-    let Some(reference) = frame_from_slice(std::slice::from_raw_parts(reference, raw_len)) else {
-        return -1.0;
-    };
-    probe.ncc_vs(&reference, 14, 1200)
+    ffi_guard(-1.0, || {
+        if raw.is_null() || reference.is_null() || raw_len != IMG_SIZE {
+            return -1.0;
+        }
+        let Some(probe) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
+            return -1.0;
+        };
+        let Some(reference) = frame_from_slice(std::slice::from_raw_parts(reference, raw_len))
+        else {
+            return -1.0;
+        };
+        probe.ncc_vs(&reference, 14, 1200)
+    })
 }
 
 #[no_mangle]
@@ -139,18 +159,23 @@ unsafe extern "C" fn sil6250_frame_extract(
     output: *mut u8,
     capacity: usize,
 ) -> isize {
-    if raw.is_null() || output.is_null() || raw_len != IMG_SIZE {
-        return -1;
-    }
-    let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
-        return -1;
-    };
-    let bytes = Zeroizing::new(Features::extract(&frame).serialize());
-    if bytes.len() > capacity {
-        return -1;
-    }
-    ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
-    bytes.len() as isize
+    ffi_guard(-1, || {
+        if raw.is_null() || output.is_null() || raw_len != IMG_SIZE {
+            return -1;
+        }
+        let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
+            return -1;
+        };
+        let bytes = Zeroizing::new(Features::extract(&frame).serialize());
+        if bytes.len() > capacity {
+            return -1;
+        }
+        let Ok(written) = isize::try_from(bytes.len()) else {
+            return -1;
+        };
+        ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        written
+    })
 }
 
 fn parse_gallery(gallery: &[u8]) -> Option<Vec<Features>> {
@@ -208,36 +233,44 @@ fn prepared_match(probe: &Features, gallery: &[Features], threshold: i32) -> i32
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_gallery_new(data: *const u8, len: usize) -> *mut Gallery {
-    if data.is_null() || len > MAX_GALLERY_BYTES {
-        return ptr::null_mut();
-    }
-    parse_gallery(std::slice::from_raw_parts(data, len))
-        .map(|features| Box::into_raw(Box::new(Gallery(features))))
-        .unwrap_or(ptr::null_mut())
+    ffi_guard(ptr::null_mut(), || {
+        if data.is_null() || len > MAX_GALLERY_BYTES {
+            return ptr::null_mut();
+        }
+        parse_gallery(std::slice::from_raw_parts(data, len))
+            .map(|features| Box::into_raw(Box::new(Gallery(features))))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_gallery_free(gallery: *mut Gallery) {
-    if !gallery.is_null() {
-        drop(Box::from_raw(gallery));
-    }
+    ffi_guard((), || {
+        if !gallery.is_null() {
+            drop(Box::from_raw(gallery));
+        }
+    });
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_probe_new(raw: *const u8, len: usize) -> *mut Probe {
-    if raw.is_null() || len != IMG_SIZE {
-        return ptr::null_mut();
-    }
-    frame_from_slice(std::slice::from_raw_parts(raw, len))
-        .map(|frame| Box::into_raw(Box::new(Probe(Features::extract(&frame)))))
-        .unwrap_or(ptr::null_mut())
+    ffi_guard(ptr::null_mut(), || {
+        if raw.is_null() || len != IMG_SIZE {
+            return ptr::null_mut();
+        }
+        frame_from_slice(std::slice::from_raw_parts(raw, len))
+            .map(|frame| Box::into_raw(Box::new(Probe(Features::extract(&frame)))))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_probe_free(probe: *mut Probe) {
-    if !probe.is_null() {
-        drop(Box::from_raw(probe));
-    }
+    ffi_guard((), || {
+        if !probe.is_null() {
+            drop(Box::from_raw(probe));
+        }
+    });
 }
 
 #[no_mangle]
@@ -246,18 +279,22 @@ unsafe extern "C" fn sil6250_probe_matches(
     gallery: *const Gallery,
     threshold: i32,
 ) -> i32 {
-    if probe.is_null() || gallery.is_null() {
-        return -1;
-    }
-    prepared_match(&(*probe).0, &(*gallery).0, threshold)
+    ffi_guard(-1, || {
+        if probe.is_null() || gallery.is_null() {
+            return -1;
+        }
+        prepared_match(&(*probe).0, &(*gallery).0, threshold)
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn sil6250_gallery_valid(gallery: *const u8, gallery_len: usize) -> bool {
-    if gallery.is_null() || gallery_len > MAX_GALLERY_BYTES {
-        return false;
-    }
-    parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)).is_some()
+    ffi_guard(false, || {
+        if gallery.is_null() || gallery_len > MAX_GALLERY_BYTES {
+            return false;
+        }
+        parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)).is_some()
+    })
 }
 
 #[no_mangle]
@@ -267,15 +304,20 @@ unsafe extern "C" fn sil6250_frame_score(
     gallery: *const u8,
     gallery_len: usize,
 ) -> i32 {
-    if raw.is_null() || gallery.is_null() || raw_len != IMG_SIZE || gallery_len > MAX_GALLERY_BYTES
-    {
-        return -1;
-    }
-    let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
-        return -1;
-    };
-    let probe = Features::extract(&frame);
-    gallery_score(&probe, std::slice::from_raw_parts(gallery, gallery_len)).unwrap_or(-1)
+    ffi_guard(-1, || {
+        if raw.is_null()
+            || gallery.is_null()
+            || raw_len != IMG_SIZE
+            || gallery_len > MAX_GALLERY_BYTES
+        {
+            return -1;
+        }
+        let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
+            return -1;
+        };
+        let probe = Features::extract(&frame);
+        gallery_score(&probe, std::slice::from_raw_parts(gallery, gallery_len)).unwrap_or(-1)
+    })
 }
 
 #[no_mangle]
@@ -286,22 +328,24 @@ unsafe extern "C" fn sil6250_frame_matches(
     gallery_len: usize,
     threshold: i32,
 ) -> i32 {
-    if raw.is_null()
-        || gallery.is_null()
-        || raw_len != IMG_SIZE
-        || gallery_len > MAX_GALLERY_BYTES
-        || !(1..=MAX_KPTS as i32).contains(&threshold)
-    {
-        return -1;
-    }
-    let Some(gallery) = parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)) else {
-        return -1;
-    };
-    let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
-        return -1;
-    };
-    let probe = Features::extract(&frame);
-    prepared_match(&probe, &gallery, threshold)
+    ffi_guard(-1, || {
+        if raw.is_null()
+            || gallery.is_null()
+            || raw_len != IMG_SIZE
+            || gallery_len > MAX_GALLERY_BYTES
+            || !(1..=MAX_KPTS as i32).contains(&threshold)
+        {
+            return -1;
+        }
+        let Some(gallery) = parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)) else {
+            return -1;
+        };
+        let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
+            return -1;
+        };
+        let probe = Features::extract(&frame);
+        prepared_match(&probe, &gallery, threshold)
+    })
 }
 
 #[cfg(test)]
@@ -503,6 +547,12 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn ffi_guard_contains_panics() {
+        assert_eq!(ffi_guard(-1, || -> i32 { panic!("boom") }), -1);
+        assert_eq!(ffi_guard(0, || 42), 42);
     }
 
     #[test]

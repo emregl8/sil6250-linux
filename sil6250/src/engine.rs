@@ -221,6 +221,14 @@ struct EngineShared {
     hs_trace_len: usize,
 }
 
+impl Drop for EngineShared {
+    fn drop(&mut self) {
+        self.rec.zeroize();
+        self.last_head.zeroize();
+        self.hs_leftover.zeroize();
+    }
+}
+
 impl EngineShared {
     fn hs_trace_push(&mut self, dir: TlsDir, data: &[u8]) {
         if self.phase != Phase::Handshake || self.hs_trace_len + data.len() > HS_TRACE_MAX {
@@ -273,8 +281,8 @@ impl Read for TransportBio {
         // and &mut e simultaneously.
         let deadline = e.handshake_deadline;
         for _ in 0..12 {
-            let mut tmp = [0u8; 512];
-            let got = read_chunk(&mut e.dev, &mut tmp, deadline)?;
+            let mut tmp = Zeroizing::new([0u8; 512]);
+            let got = read_chunk(&mut e.dev, &mut tmp[..], deadline)?;
             if got > 0 {
                 e.hs_trace_push(TlsDir::SensorToHost, &tmp[..got]);
                 e.hs_leftover[..got].copy_from_slice(&tmp[..got]);
@@ -326,11 +334,11 @@ fn write_chunk(
     if payload_len > SC_TX_MAX {
         return Err(io::Error::from_raw_os_error(nix::libc::EINVAL));
     }
-    let mut tx = [0u8; SC_TX_MAX];
+    let mut tx = Zeroizing::new([0u8; SC_TX_MAX]);
     if data.len() > 1 {
         tx[..data.len() - 1].copy_from_slice(&data[1..]);
     }
-    let mut rx = [0u8; 64];
+    let mut rx = Zeroizing::new([0u8; 64]);
     let timeout_ms = bounded_timeout(deadline, 500)?;
     dev.xfer_raw(
         0x00,                        // SC_CMD_WRITE
@@ -339,7 +347,7 @@ fn write_chunk(
         (data.len() as u8).wrapping_add(15),
         data[0] as u32,
         &tx[..payload_len],
-        &mut rx,
+        &mut rx[..],
         1,
         timeout_ms,
         0,
@@ -355,7 +363,7 @@ fn read_chunk(
 ) -> io::Result<usize> {
     let want = out.len().min(512);
     let rx_cap = (SC_RX_OFF + want + 16).min(PETAIC_READ_CHUNK_MAX) & !7;
-    let mut rx = [0u8; PETAIC_READ_CHUNK_MAX];
+    let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
 
     // Bound the lone-marker continuation loop: a wedged sensor that keeps
     // returning the 0x5A continuation marker would otherwise spin forever,
@@ -524,7 +532,7 @@ fn sc_prelude(
 // ---- image-phase bulk record reader ----------------------------------------
 
 fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
-    let mut rx = [0u8; PETAIC_READ_CHUNK_MAX];
+    let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
 
     let r = if e.rec_idx == 0 {
         let region = [((IMG_BULK0_LEN >> 8) & 0xff) as u8, 0, 0, 0, 0, 0, 0];
@@ -532,7 +540,7 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
         for _ in 0..IMG_BULK0_RETRIES {
             result = e.dev.xfer_raw(
                 PETAIT_CMD_TLS_DATA, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT,
-                PETAIT_OUTER_TYPE_STD, IMG_BULK0_LEN & 0xff, &region, &mut rx, 1, 400, 0,
+                PETAIT_OUTER_TYPE_STD, IMG_BULK0_LEN & 0xff, &region, &mut rx[..], 1, 400, 0,
             );
             match &result {
                 Err(e2) if e2.raw_os_error() == Some(nix::libc::ETIMEDOUT) => continue,
@@ -550,7 +558,7 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
         let mut result = Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
         for _ in 0..IMG_CONT_RETRIES {
             e.dev.pause(Duration::from_millis(40))?;
-            result = e.dev.xfer_raw(0, 0, 0, 0, 0, &[], &mut rx, 2, 700, PETAIC_XFER_READ_ONLY);
+            result = e.dev.xfer_raw(0, 0, 0, 0, 0, &[], &mut rx[..], 2, 700, PETAIC_XFER_READ_ONLY);
             match &result {
                 Err(e2) if e2.raw_os_error() == Some(nix::libc::ETIMEDOUT) => continue,
                 Err(_) => break,
@@ -902,6 +910,7 @@ impl Engine {
             return self.session_handshake(&KeyPlan::ring(k), deadline);
         }
         for k in 0..PSK_KEYS.len() {
+            self.shared.dev.check_control()?;
             if Instant::now() >= deadline {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
@@ -933,6 +942,8 @@ impl Engine {
                     if provisioned.is_ok() {
                         return self.shared.dev.check_control();
                     }
+                    // Sleep or cancellation says nothing about firmware support.
+                    self.shared.dev.check_control()?;
                     // No ack means this firmware does not take cmd 0x27 (or
                     // choked on it): don't offer it again on this engine. An
                     // acked key whose handshake then failed may just be a
@@ -1003,7 +1014,10 @@ impl Engine {
                 Ok(0) => return Err(io::Error::from_raw_os_error(nix::libc::EIO)),
                 Ok(n) => off += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+                    // Image read timed out after request_image(): the TLS stream
+                    // may be desynced, so return EIO to trigger session_drop() + retry
+                    // rather than ETIMEDOUT (which capture_frame treats as "no finger").
+                    return Err(io::Error::from_raw_os_error(nix::libc::EIO));
                 }
                 Err(e) => return Err(e),
             }
@@ -1037,11 +1051,12 @@ impl Engine {
             match self.capture_through_session(&mut img, fm) {
                 Ok(()) => { self.shared.dev.check_control()?; return Ok(*img); },
                 Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) && attempt == 0 => {
+                    self.shared.dev.check_control()?;
                     return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
                 }
                 Err(e) => {
-                    self.shared.dev.check_control()?;
                     self.session_drop();
+                    self.shared.dev.check_control()?;
                     if self.shared.verbose {
                         eprintln!(
                             "[engine] attempt {} failed ({}); re-handshaking",

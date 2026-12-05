@@ -57,6 +57,9 @@ fn sleep_offset() -> std::io::Result<Duration> {
         if unsafe { nix::libc::clock_gettime(clock, &mut ts) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+            return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+        }
         Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
     let monotonic = read(nix::libc::CLOCK_MONOTONIC)?;
@@ -234,7 +237,11 @@ impl PetaicDev {
 
     /// Qword-aligned read from the RX region (+0x200).
     pub fn shm_read(&self, buf: &mut [u8]) -> std::io::Result<()> {
-        if buf.len() % 8 != 0 || PETAIC_RX_OFFSET + buf.len() > self.window_size {
+        if buf.len() % 8 != 0
+            || PETAIC_RX_OFFSET
+                .checked_add(buf.len())
+                .is_none_or(|end| end > self.window_size)
+        {
             return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
         }
         self.check_control()?;
@@ -303,7 +310,7 @@ impl PetaicDev {
             self.dump("TX", &tx[..frame_len]);
         }
 
-        let mut rx = [0u8; PETAIC_READ_CHUNK_MAX];
+        let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
         let tries = if tries == 0 { 1 } else { tries };
         for _ in 0..tries {
             self.check_control()?;
@@ -375,7 +382,7 @@ impl PetaicDev {
             self.dump("TX-RAW", &tx[..frame_len]);
         }
 
-        let mut rx = [0u8; PETAIC_READ_CHUNK_MAX];
+        let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
         let tries = if tries == 0 { 1 } else { tries };
         for _ in 0..tries {
             self.check_control()?;
