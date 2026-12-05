@@ -428,6 +428,9 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 	file->private_data = s;
 
 	/* Private (non-shared) MMIO mapping must be rejected with -EINVAL. */
+	vma->vm_start = 0;
+	vma->vm_end = PAGE_SIZE;
+	vma->vm_pgoff = 0;
 	pm_vma_set_flags(vma, VM_READ | VM_WRITE);
 	if (sil6250_mmap(file, vma) != -EINVAL) {
 		ret = -EPROTO;
@@ -437,6 +440,47 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 	/* Executable MMIO mapping must be rejected with -EPERM. */
 	pm_vma_set_flags(vma, VM_SHARED | VM_READ | VM_WRITE | VM_EXEC);
 	if (sil6250_mmap(file, vma) != -EPERM) {
+		ret = -EPROTO;
+		goto out;
+	}
+
+	/* Non-zero page offset must be rejected with -EINVAL. */
+	vma->vm_pgoff = 1;
+	pm_vma_set_flags(vma, VM_SHARED | VM_READ | VM_WRITE);
+	if (sil6250_mmap(file, vma) != -EINVAL) {
+		ret = -EPROTO;
+		goto out;
+	}
+
+	/* Oversized mapping must be rejected with -EINVAL. */
+	vma->vm_pgoff = 0;
+	vma->vm_end = PAGE_SIZE * 2;
+	if (sil6250_mmap(file, vma) != -EINVAL) {
+		ret = -EPROTO;
+		goto out;
+	}
+
+	/* Valid mapping must clear VM_MAYEXEC and set VM_DONTCOPY. */
+	vma->vm_end = PAGE_SIZE;
+	pm_vma_set_flags(vma, VM_SHARED | VM_READ | VM_WRITE | VM_MAYEXEC);
+	{
+		vm_flags_t out_flags = 0;
+
+		if (sil6250_validate_mmap_vma(s, vma, &out_flags) != 0 ||
+		    (out_flags & VM_MAYEXEC) ||
+		    !(out_flags & VM_DONTCOPY)) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+
+	/* Window alignment and upper-bound checks. */
+	if (sil6250_valid_window(PAGE_SIZE + 1, PAGE_SIZE) ||
+	    sil6250_valid_window(PAGE_SIZE, 0) ||
+	    sil6250_valid_window(PAGE_SIZE, PAGE_SIZE / 2) ||
+	    sil6250_valid_window(PAGE_SIZE, SIL6250_WINDOW_MAX + PAGE_SIZE) ||
+	    !sil6250_valid_window(0xFE800000UL, PAGE_SIZE) ||
+	    !sil6250_valid_window(0xFE800000UL, SIL6250_WINDOW_MAX)) {
 		ret = -EPROTO;
 		goto out;
 	}
@@ -466,6 +510,7 @@ static int __init pm_test_init(void)
 		return -ENOMEM;
 	}
 	s->dev = &pdev->dev;
+	s->window_size = PAGE_SIZE;
 	s->gpio_write_done = PM_FAKE_WRITE_DONE;
 	s->gpio_read_done = PM_FAKE_READ_DONE;
 	init_completion(&s->rx_irq);

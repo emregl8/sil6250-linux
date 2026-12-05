@@ -39,6 +39,9 @@
 #define SIL6250_DRV_NAME "sil6250"
 #define SIL6250_WAIT_DEFAULT_MS	500
 #define SIL6250_WAIT_MAX_MS	30000
+#define SIL6250_WINDOW_MAX	(64 * 1024)
+#define SIL6250_MMAP_CLEAR_FLAGS VM_MAYEXEC
+#define SIL6250_MMAP_SET_FLAGS	VM_DONTCOPY
 
 struct sil6250 {
 	struct device *dev;
@@ -402,9 +405,17 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 }
 
-static int sil6250_mmap(struct file *file, struct vm_area_struct *vma)
+static bool sil6250_valid_window(phys_addr_t phys, resource_size_t size)
 {
-	struct sil6250 *s = sil6250_from_file(file);
+	return PAGE_ALIGNED(phys) && size > 0 && PAGE_ALIGNED(size) &&
+	       size <= SIL6250_WINDOW_MAX;
+}
+
+static int sil6250_validate_mmap_vma(struct sil6250 *s,
+				     const struct vm_area_struct *vma,
+				     vm_flags_t *out_flags)
+{
+	unsigned long size;
 
 	if (READ_ONCE(s->removing))
 		return -ENODEV;
@@ -412,13 +423,36 @@ static int sil6250_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	if (vma->vm_flags & VM_EXEC)
 		return -EPERM;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-	vm_flags_clear(vma, VM_MAYEXEC);
-#else
-	vma->vm_flags &= ~VM_MAYEXEC;
-#endif
+	if (vma->vm_pgoff != 0)
+		return -EINVAL;
+	if (vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+	size = vma->vm_end - vma->vm_start;
+	if (size > PAGE_ALIGN(s->window_size))
+		return -EINVAL;
+	if (out_flags)
+		*out_flags = (vma->vm_flags & ~SIL6250_MMAP_CLEAR_FLAGS) |
+			     SIL6250_MMAP_SET_FLAGS;
+	return 0;
+}
 
-	/* MMIO window: non-cached, non-executable, and strictly device-scoped. */
+static int sil6250_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct sil6250 *s = sil6250_from_file(file);
+	int rc;
+
+	rc = sil6250_validate_mmap_vma(s, vma, NULL);
+	if (rc)
+		return rc;
+
+	/* MMIO window: non-cached, non-executable, non-inherited, device-scoped. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_clear(vma, SIL6250_MMAP_CLEAR_FLAGS);
+	vm_flags_set(vma, SIL6250_MMAP_SET_FLAGS);
+#else
+	vma->vm_flags &= ~SIL6250_MMAP_CLEAR_FLAGS;
+	vma->vm_flags |= SIL6250_MMAP_SET_FLAGS;
+#endif
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	return vm_iomap_memory(vma, s->window_phys, s->window_size);
 }
@@ -466,9 +500,10 @@ static int sil6250_probe(struct platform_device *pdev)
 	}
 	s->window_phys = res->start;
 	s->window_size = resource_size(res);
-	if (!s->window_size || s->window_size > U32_MAX) {
-		dev_err(&pdev->dev, "invalid mailbox MMIO window size %pa\n",
-			&s->window_size);
+	if (!sil6250_valid_window(s->window_phys, s->window_size)) {
+		dev_err(&pdev->dev,
+			"invalid mailbox MMIO window phys=%pa size=%pa\n",
+			&s->window_phys, &s->window_size);
 		return -EINVAL;
 	}
 	s->window = devm_ioremap_resource(&pdev->dev, res);
