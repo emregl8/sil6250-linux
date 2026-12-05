@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..4feb7787
+index 00000000..9927d9c7
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,975 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -162,13 +162,26 @@ index 00000000..4feb7787
 +}
 +
 +static void
++queue_on_task_context (GTask         *task,
++                       GSourceFunc    func,
++                       gpointer       data,
++                       GDestroyNotify notify)
++{
++  GSource *source = g_idle_source_new ();
++
++  g_source_set_priority (source, G_PRIORITY_DEFAULT);
++  g_source_set_callback (source, func, data, notify);
++  g_source_attach (source, g_task_get_context (task));
++  g_source_unref (source);
++}
++
++static void
 +queue_progress (GTask *task, guint stage)
 +{
 +  Progress *progress = g_new0 (Progress, 1);
 +  progress->device = g_object_ref (g_task_get_source_object (task));
 +  progress->stage = stage;
-+  g_main_context_invoke_full (g_task_get_context (task), G_PRIORITY_DEFAULT,
-+                              report_progress, progress, progress_free);
++  queue_on_task_context (task, report_progress, progress, progress_free);
 +}
 +
 +static gboolean
@@ -200,8 +213,7 @@ index 00000000..4feb7787
 +  status->action = action;
 +  status->added = added;
 +  status->removed = removed;
-+  g_main_context_invoke_full (g_task_get_context (task), G_PRIORITY_DEFAULT,
-+                              report_finger_status, status, finger_status_free);
++  queue_on_task_context (task, report_finger_status, status, finger_status_free);
 +}
 +
 +static int32_t
@@ -254,8 +266,7 @@ index 00000000..4feb7787
 +  SuspendAck *ack = g_new0 (SuspendAck, 1);
 +  ack->device = g_object_ref (g_task_get_source_object (task));
 +  ack->gen = gen;
-+  g_main_context_invoke_full (g_task_get_context (task), G_PRIORITY_DEFAULT,
-+                              complete_suspend_idle, ack, suspend_ack_free);
++  queue_on_task_context (task, complete_suspend_idle, ack, suspend_ack_free);
 +}
 +
 +static guint32
@@ -317,7 +328,10 @@ index 00000000..4feb7787
 +      if (acked_gen != self->suspend_gen)
 +        {
 +          acked_gen = self->suspend_gen;
++          g_mutex_unlock (&self->state_lock);
 +          queue_suspend_ack (task, acked_gen);
++          g_mutex_lock (&self->state_lock);
++          continue;
 +        }
 +      g_cond_wait (&self->state_cond, &self->state_lock);
 +    }
