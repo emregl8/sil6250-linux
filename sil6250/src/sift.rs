@@ -725,8 +725,12 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
             let dr = (rdx * rdx + rdy * rdy).sqrt();
             if dp >= PS_MIN_SEP && dr >= PS_MIN_SEP {
                 let tol = PS_DIST_TOL_A * dp.max(dr) + PS_DIST_TOL_B;
+                let vec_rot = ang_wrap(rdy.atan2(rdx) - pdy.atan2(pdx));
+                let vec_tol = PS_ORI_TOL + (PS_DIST_TOL_B / dp.max(dr)).atan();
                 if (dp - dr).abs() <= tol
                     && ang_wrap(corr[i].dori - corr[j].dori).abs() <= PS_ORI_TOL
+                    && ang_wrap(vec_rot - corr[i].dori).abs() <= vec_tol
+                    && ang_wrap(vec_rot - corr[j].dori).abs() <= vec_tol
                 {
                     comp[i * m + j] = 1;
                     comp[j * m + i] = 1;
@@ -829,5 +833,49 @@ mod matching_tests {
             point.y = 12.0;
         }
         assert_eq!(match_features(&probe, &reference), 1);
+    }
+
+    #[test]
+    fn rejects_reflected_and_rotation_inconsistent_layouts() {
+        let probe = grid(0.0, 0.0, 0);
+
+        // True 90-degree rigid rotation (positions + orientations) must still match fully.
+        let rotated = Features {
+            kp: probe
+                .kp
+                .iter()
+                .map(|p| {
+                    let cx = p.x - 23.0;
+                    let cy = p.y - 23.0;
+                    Keypoint {
+                        x: 23.0 - cy,
+                        y: 23.0 + cx,
+                        ori: (p.ori + PI * 0.5).rem_euclid(std::f32::consts::TAU),
+                        ..*p
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(match_features(&probe, &rotated), 16);
+
+        // Positions rotated 90 degrees while orientations stayed at 0 must be rejected.
+        let inconsistent = Features {
+            kp: rotated
+                .kp
+                .iter()
+                .map(|p| Keypoint { ori: 0.0, ..*p })
+                .collect(),
+        };
+        assert!(match_features(&probe, &inconsistent) < 5);
+
+        // Mirror reflection preserves all pairwise distances but violates SE(2) geometry.
+        let reflected = Features {
+            kp: probe
+                .kp
+                .iter()
+                .map(|p| Keypoint { x: 46.0 - p.x, ..*p })
+                .collect(),
+        };
+        assert!(match_features(&probe, &reflected) < 5);
     }
 }
