@@ -561,6 +561,7 @@ static void sil6250_remove(struct platform_device *pdev)
 	wait_event(s->users_wait, atomic_read(&s->users) == 0);
 	mutex_lock(&s->lifecycle_lock);
 	mutex_unlock(&s->lifecycle_lock);
+	sil6250_quiesce_gpios(s);
 }
 
 static int sil6250_pm_suspend(struct device *dev)

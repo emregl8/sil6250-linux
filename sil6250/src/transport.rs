@@ -125,10 +125,11 @@ impl PetaicDev {
                 .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
             val
         };
-        if sz == 0 {
+        const MAX_WINDOW_SIZE: usize = 64 * 1024;
+        let size = sz as usize;
+        if size < PETAIC_RX_OFFSET + 8 || size > MAX_WINDOW_SIZE {
             return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
         }
-        let size = sz as usize;
 
         let window = unsafe {
             mmap(

@@ -107,15 +107,17 @@ pub fn key_id(key: &[u8; PSK_LEN]) -> [u8; 48] {
 
 /// The PSK identity a sensor keyed with `key` presents: `SHA384(key)[..32]`.
 pub fn identity(key: &[u8; PSK_LEN]) -> [u8; IDENTITY_LEN] {
+    let digest = Zeroizing::new(key_id(key));
     let mut id = [0u8; IDENTITY_LEN];
-    id.copy_from_slice(&key_id(key)[..IDENTITY_LEN]);
+    id.copy_from_slice(&digest[..IDENTITY_LEN]);
     id
 }
 
 /// The cmd 0x28 data a sensor keyed with `key` returns: key id + 16 zeros.
 pub fn key_id_data(key: &[u8; PSK_LEN]) -> [u8; KEY_ID_LEN] {
+    let digest = Zeroizing::new(key_id(key));
     let mut out = [0u8; KEY_ID_LEN];
-    out[..48].copy_from_slice(&key_id(key));
+    out[..48].copy_from_slice(&digest[..]);
     out
 }
 

@@ -672,7 +672,7 @@ fn poll_finger_state(dev: &mut PetaicDev, timeout_ms: u32, wanted: u8) -> io::Re
             return Ok(true);
         }
         dev.check_control()?;
-        dev.pause(Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now())))?;
+        dev.pause(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())))?;
     }
     Ok(false)
 }
@@ -881,13 +881,18 @@ impl Engine {
 
     fn session_drop(&mut self) {
         self.session = None;
+        self.shared.rec.zeroize();
+        self.shared.rec_len = 0;
+        self.shared.rec_off = 0;
+        self.shared.last_head.zeroize();
+        self.shared.hs_leftover.zeroize();
+        self.shared.hs_leftover_len = 0;
+        self.shared.hs_leftover_off = 0;
     }
 
     fn session_handshake(&mut self, plan: &KeyPlan, deadline: Instant) -> io::Result<()> {
-        self.session = None;
+        self.session_drop();
         self.shared.phase = Phase::Handshake;
-        self.shared.hs_leftover_len = 0;
-        self.shared.hs_leftover_off = 0;
         for (_, buf) in &mut self.shared.hs_trace {
             buf.zeroize();
         }
@@ -1099,7 +1104,10 @@ impl Engine {
         let deadline = Instant::now() + IMAGE_TRANSFER_TIMEOUT;
         self.shared.image_deadline = Some(deadline);
         let read_res = (|| -> io::Result<()> {
-            let ssl = self.session.as_mut().unwrap();
+            let ssl = self
+                .session
+                .as_mut()
+                .ok_or_else(|| io::Error::from_raw_os_error(nix::libc::EIO))?;
             while off < IMG_TOTAL {
                 if Instant::now() >= deadline {
                     return Err(io::Error::from_raw_os_error(nix::libc::EIO));
@@ -1119,6 +1127,10 @@ impl Engine {
             Ok(())
         })();
         self.shared.image_deadline = None;
+        self.shared.rec.zeroize();
+        self.shared.rec_len = 0;
+        self.shared.rec_off = 0;
+        self.shared.last_head.zeroize();
         read_res?;
 
         let want = checksum(&plain[..IMG_SIZE]);
