@@ -54,34 +54,46 @@ impl Frame {
 const LN_R: usize = 6;
 
 fn box_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], r: usize) {
-    let inv = 1.0f32 / (2 * r + 1) as f32;
+    let inv = (1.0f32 / (2 * r + 1) as f32) as f64;
     let mut tmp = Zeroizing::new([0f32; PM_N]);
 
-    // Along y (axis 0).
+    // Along y (axis 0), O(N) sliding window with zero-padded borders.
     for x in 0..PM_W {
+        let mut s = 0.0f64;
+        let init_end = r.min(PM_H - 1);
+        for y in 0..=init_end {
+            s += inp[y * PM_W + x] as f64;
+        }
         for y in 0..PM_H {
-            let mut s = 0.0f64;
-            let k_start = if y >= r { 0 } else { r - y };
-            let k_end = if y + r < PM_H { 2 * r } else { PM_H - 1 + r - y };
-            for k in k_start..=k_end {
-                let yy = y + k - r;
-                s += inp[yy * PM_W + x] as f64;
+            tmp[y * PM_W + x] = (s * inv) as f32;
+            if y >= r {
+                s -= inp[(y - r) * PM_W + x] as f64;
             }
-            tmp[y * PM_W + x] = (s * inv as f64) as f32;
+            let add_y = y + r + 1;
+            if add_y < PM_H {
+                s += inp[add_y * PM_W + x] as f64;
+            }
         }
     }
 
-    // Along x (axis 1).
+    // Along x (axis 1), O(N) sliding window with zero-padded borders.
     for y in 0..PM_H {
+        let row = &tmp[y * PM_W..(y + 1) * PM_W];
+        let dst = &mut out[y * PM_W..(y + 1) * PM_W];
+        let mut s = 0.0f64;
+        let init_end = r.min(PM_W - 1);
+        for &v in &row[..=init_end] {
+            s += v as f64;
+        }
         for x in 0..PM_W {
-            let mut s = 0.0f64;
-            let k_start = if x >= r { 0 } else { r - x };
-            let k_end = if x + r < PM_W { 2 * r } else { PM_W - 1 + r - x };
-            for k in k_start..=k_end {
-                let xx = x + k - r;
-                s += tmp[y * PM_W + xx] as f64;
+            dst[x] = (s * inv) as f32;
+            if x >= r {
+                s -= row[x - r] as f64;
             }
-            out[y * PM_W + x] = (s * inv as f64) as f32;
+            let add_x = x + r + 1;
+            if add_x < PM_W {
+                s += row[add_x] as f64;
+            }
         }
     }
 }
@@ -194,6 +206,46 @@ pub fn best_shift_ncc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_blur_matches_naive_reference() {
+        let mut inp = [0.0f32; PM_N];
+        let mut state = 0x1234_5678u32;
+        for px in &mut inp {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *px = ((state & 0xff) as f32) - 127.5;
+        }
+        let mut fast = [0.0f32; PM_N];
+        box_blur(&inp, &mut fast, LN_R);
+
+        let inv = 1.0f64 / (2 * LN_R + 1) as f64;
+        let mut tmp = [0.0f32; PM_N];
+        for x in 0..PM_W {
+            for y in 0..PM_H {
+                let mut s = 0.0f64;
+                let k_start = LN_R.saturating_sub(y);
+                let k_end = if y + LN_R < PM_H { 2 * LN_R } else { PM_H - 1 + LN_R - y };
+                for k in k_start..=k_end {
+                    s += inp[(y + k - LN_R) * PM_W + x] as f64;
+                }
+                tmp[y * PM_W + x] = (s * inv) as f32;
+            }
+        }
+        for y in 0..PM_H {
+            for x in 0..PM_W {
+                let mut s = 0.0f64;
+                let k_start = LN_R.saturating_sub(x);
+                let k_end = if x + LN_R < PM_W { 2 * LN_R } else { PM_W - 1 + LN_R - x };
+                for k in k_start..=k_end {
+                    s += tmp[y * PM_W + (x + k - LN_R)] as f64;
+                }
+                let expected = (s * inv) as f32;
+                assert!((fast[y * PM_W + x] - expected).abs() < 1e-4);
+            }
+        }
+    }
 
     #[test]
     fn extreme_shift_bounds_do_not_panic() {

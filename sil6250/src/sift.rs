@@ -121,9 +121,17 @@ impl Features {
             let resp = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
             off += 4;
             let mut desc = Zeroizing::new([0.0f32; DESC_DIM]);
+            let mut desc_norm2 = 0.0f32;
+            let mut desc_valid = true;
             for i in 0..DESC_DIM {
-                desc[i] = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                let v = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
                 off += 4;
+                if !v.is_finite() || !(-1.001..=1.001).contains(&v) {
+                    desc_valid = false;
+                } else {
+                    desc_norm2 += v * v;
+                }
+                desc[i] = v;
             }
             if !x.is_finite()
                 || !y.is_finite()
@@ -132,9 +140,11 @@ impl Features {
                 || !resp.is_finite()
                 || !(0.0..PM_W as f32).contains(&x)
                 || !(0.0..PM_H as f32).contains(&y)
-                || scale <= 0.0
+                || !(0.0 < scale && scale <= 64.0)
+                || resp < 0.0
                 || !(-std::f32::consts::TAU..=std::f32::consts::TAU).contains(&ori)
-                || desc.iter().any(|v| !v.is_finite())
+                || !desc_valid
+                || desc_norm2 > 1.05
             {
                 return None;
             }
@@ -202,6 +212,30 @@ mod serialization_tests {
         let wrapped = ang_wrap(1e30);
         assert!((-PI..=PI).contains(&wrapped));
     }
+
+    #[test]
+    fn rejects_out_of_range_scale_response_and_descriptors() {
+        let make = |scale: f32, resp: f32, fill: f32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"SILF");
+            bytes.extend_from_slice(&[1, 0, 0, 0]);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&10.0f32.to_le_bytes());
+            bytes.extend_from_slice(&10.0f32.to_le_bytes());
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            bytes.extend_from_slice(&resp.to_le_bytes());
+            for _ in 0..DESC_DIM {
+                bytes.extend_from_slice(&fill.to_le_bytes());
+            }
+            bytes
+        };
+        assert!(Features::deserialize(&make(1.5, 1.0, 0.0)).is_some());
+        assert!(Features::deserialize(&make(65.0, 1.0, 0.0)).is_none());
+        assert!(Features::deserialize(&make(1.5, -0.1, 0.0)).is_none());
+        assert!(Features::deserialize(&make(1.5, 1.0, 1e30)).is_none());
+        assert!(Features::deserialize(&make(1.5, 1.0, 0.5)).is_none());
+    }
 }
 
 // ---- Gaussian blur (zero-clamped border) -----------------------------------
@@ -222,26 +256,48 @@ fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
     }
 
     let mut tmp = Zeroizing::new([0f32; PM_N]);
-    // Horizontal pass.
+    // Horizontal pass: separate interior (no border clamping) from edges.
     for y in 0..PM_H {
-        for x in 0..PM_W {
+        let src = &inp[y * PM_W..(y + 1) * PM_W];
+        let dst = &mut tmp[y * PM_W..(y + 1) * PM_W];
+        let left_end = r.min(PM_W);
+        for x in 0..left_end {
             let mut s = 0.0f32;
             for i in 0..klen {
                 let xi = (x as i32 + i as i32 - r as i32).clamp(0, PM_W as i32 - 1) as usize;
-                s += k[i] * inp[y * PM_W + xi];
+                s += k[i] * src[xi];
             }
-            tmp[y * PM_W + x] = s;
+            dst[x] = s;
         }
-    }
-    // Vertical pass.
-    for y in 0..PM_H {
-        for x in 0..PM_W {
+        let right_start = PM_W.saturating_sub(r).max(left_end);
+        for x in left_end..right_start {
+            let mut s = 0.0f32;
+            let base = x - r;
+            for i in 0..klen {
+                s += k[i] * src[base + i];
+            }
+            dst[x] = s;
+        }
+        for x in right_start..PM_W {
             let mut s = 0.0f32;
             for i in 0..klen {
-                let yi = (y as i32 + i as i32 - r as i32).clamp(0, PM_H as i32 - 1) as usize;
-                s += k[i] * tmp[yi * PM_W + x];
+                let xi = (x as i32 + i as i32 - r as i32).clamp(0, PM_W as i32 - 1) as usize;
+                s += k[i] * src[xi];
             }
-            out[y * PM_W + x] = s;
+            dst[x] = s;
+        }
+    }
+    // Vertical pass: sequential row-wise accumulation for SIMD vectorization.
+    for y in 0..PM_H {
+        let dst = &mut out[y * PM_W..(y + 1) * PM_W];
+        dst.fill(0.0);
+        for i in 0..klen {
+            let ki = k[i];
+            let yi = (y as i32 + i as i32 - r as i32).clamp(0, PM_H as i32 - 1) as usize;
+            let src = &tmp[yi * PM_W..(yi + 1) * PM_W];
+            for x in 0..PM_W {
+                dst[x] += ki * src[x];
+            }
         }
     }
 }
@@ -379,32 +435,35 @@ fn spatial_nms(cand: &mut [Candidate], out: &mut [Candidate]) -> usize {
 
 const ORI_BINS: usize = 36;
 
-fn dominant_orientation(gx: &[f32; PM_N], gy: &[f32; PM_N], cx: f32, cy: f32, scale: f32) -> f32 {
+fn dominant_orientation(
+    mag_img: &[f32; PM_N],
+    ang_img: &[f32; PM_N],
+    cx: f32,
+    cy: f32,
+    scale: f32,
+) -> f32 {
     let mut hist = Zeroizing::new([0f32; ORI_BINS]);
     let radius = (4.0 * scale + 0.5) as i32;
     let sig = 1.5 * scale;
     let expden = 2.0 * sig * sig;
     let xi = (cx + 0.5) as i32;
     let yi = (cy + 0.5) as i32;
+    let dy_min = (-radius).max(-yi);
+    let dy_max = radius.min(PM_H as i32 - 1 - yi);
+    let dx_min = (-radius).max(-xi);
+    let dx_max = radius.min(PM_W as i32 - 1 - xi);
 
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let x = xi + dx;
-            let y = yi + dy;
-            if x < 0 || x >= PM_W as i32 || y < 0 || y >= PM_H as i32 {
-                continue;
-            }
-            let idx = y as usize * PM_W + x as usize;
-            let gxv = gx[idx];
-            let gyv = gy[idx];
-            let mag = (gxv * gxv + gyv * gyv).sqrt();
+    for dy in dy_min..=dy_max {
+        let row = (yi + dy) as usize * PM_W;
+        for dx in dx_min..=dx_max {
+            let idx = row + (xi + dx) as usize;
             let w = (-(dx * dx + dy * dy) as f32 / expden).exp();
-            let mut ang = gyv.atan2(gxv);
+            let mut ang = ang_img[idx];
             if ang < 0.0 {
                 ang += 2.0 * PI;
             }
             let bin = ((ang / (2.0 * PI) * ORI_BINS as f32) as usize).min(ORI_BINS - 1);
-            hist[bin] += w * mag;
+            hist[bin] += w * mag_img[idx];
         }
     }
 
@@ -435,8 +494,9 @@ fn dominant_orientation(gx: &[f32; PM_N], gy: &[f32; PM_N], cx: f32, cy: f32, sc
 const PS_D: usize = 4; // spatial cells per axis
 const PS_OBINS: usize = 8;
 const PS_MAGFAC: f32 = 3.0;
+const _: () = assert!(PS_OBINS == 8);
 
-fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
+fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Keypoint) {
     let mut hist = Zeroizing::new([[[0f32; PS_OBINS]; PS_D]; PS_D]);
 
     let cell = PS_MAGFAC * kp.scale;
@@ -445,29 +505,30 @@ fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
     let radius = (cell * (PS_D as f32 + 1.0) * 0.5 * std::f32::consts::SQRT_2 + 0.5) as i32;
     let xi = (kp.x + 0.5) as i32;
     let yi = (kp.y + 0.5) as i32;
+    let dy_min = (-radius).max(-yi);
+    let dy_max = radius.min(PM_H as i32 - 1 - yi);
+    let dx_min = (-radius).max(-xi);
+    let dx_max = radius.min(PM_W as i32 - 1 - xi);
     let expden = 2.0 * (0.5 * PS_D as f32).powi(2);
 
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let x = xi + dx;
-            let y = yi + dy;
-            if x < 0 || x >= PM_W as i32 || y < 0 || y >= PM_H as i32 {
-                continue;
-            }
-            let idx = y as usize * PM_W + x as usize;
-            let rx = (ct * dx as f32 + st * dy as f32) / cell;
-            let ry = (-st * dx as f32 + ct * dy as f32) / cell;
+    for dy in dy_min..=dy_max {
+        let row = (yi + dy) as usize * PM_W;
+        let dyf = dy as f32;
+        let st_dy = st * dyf;
+        let ct_dy = ct * dyf;
+        for dx in dx_min..=dx_max {
+            let dxf = dx as f32;
+            let rx = (ct * dxf + st_dy) / cell;
+            let ry = (-st * dxf + ct_dy) / cell;
             let cbx = rx + PS_D as f32 * 0.5 - 0.5;
             let cby = ry + PS_D as f32 * 0.5 - 0.5;
             if cbx <= -1.0 || cbx >= PS_D as f32 || cby <= -1.0 || cby >= PS_D as f32 {
                 continue;
             }
 
-            let gxv = gx[idx];
-            let gyv = gy[idx];
-            let mag = (gxv * gxv + gyv * gyv).sqrt();
+            let idx = row + (xi + dx) as usize;
             let w = (-(rx * rx + ry * ry) / expden).exp();
-            let mut ang = gyv.atan2(gxv) - kp.ori;
+            let mut ang = ang_img[idx] - kp.ori;
             while ang < 0.0 {
                 ang += 2.0 * PI;
             }
@@ -475,7 +536,7 @@ fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
                 ang -= 2.0 * PI;
             }
             let obin = ang / (2.0 * PI) * PS_OBINS as f32;
-            let wmag = w * mag;
+            let wmag = w * mag_img[idx];
 
             let x0 = cbx.floor() as i32;
             let y0 = cby.floor() as i32;
@@ -483,6 +544,9 @@ fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
             let fx = cbx - x0 as f32;
             let fy = cby - y0 as f32;
             let fo = obin - o0 as f32;
+            let o_a = (o0 & 7) as usize;
+            let o_b = ((o0 + 1) & 7) as usize;
+            let wo0 = 1.0 - fo;
 
             for iy in 0..=1i32 {
                 let yy = y0 + iy;
@@ -490,17 +554,16 @@ fn compute_descriptor(gx: &[f32; PM_N], gy: &[f32; PM_N], kp: &mut Keypoint) {
                     continue;
                 }
                 let wy = if iy == 1 { fy } else { 1.0 - fy };
+                let hy = &mut hist[yy as usize];
                 for ix in 0..=1i32 {
                     let xx = x0 + ix;
                     if xx < 0 || xx >= PS_D as i32 {
                         continue;
                     }
                     let wx = if ix == 1 { fx } else { 1.0 - fx };
-                    for io in 0..=1i32 {
-                        let oo = ((o0 + io).rem_euclid(PS_OBINS as i32)) as usize;
-                        let wo = if io == 1 { fo } else { 1.0 - fo };
-                        hist[yy as usize][xx as usize][oo] += wmag * wy * wx * wo;
-                    }
+                    let hx = &mut hy[xx as usize];
+                    hx[o_a] += wmag * wy * wx * wo0;
+                    hx[o_b] += wmag * wy * wx * fo;
                 }
             }
         }
@@ -590,8 +653,16 @@ pub fn extract(f: &Frame) -> Features {
     let mut sm = Zeroizing::new([0f32; PM_N]);
     let mut gx = Zeroizing::new([0f32; PM_N]);
     let mut gy = Zeroizing::new([0f32; PM_N]);
+    let mut mag_img = Zeroizing::new([0f32; PM_N]);
+    let mut ang_img = Zeroizing::new([0f32; PM_N]);
     gaussian_blur(&f.px, &mut sm, 1.0);
     gradients(&sm, &mut gx, &mut gy);
+    for i in 0..PM_N {
+        let gxv = gx[i];
+        let gyv = gy[i];
+        mag_img[i] = (gxv * gxv + gyv * gyv).sqrt();
+        ang_img[i] = gyv.atan2(gxv);
+    }
 
     let mut out = Features::new();
     for i in 0..nk {
@@ -603,8 +674,8 @@ pub fn extract(f: &Frame) -> Features {
             ori: 0.0,
             desc: [0.0; DESC_DIM],
         };
-        kp.ori = dominant_orientation(&gx, &gy, kp.x, kp.y, kp.scale);
-        compute_descriptor(&gx, &gy, &mut kp);
+        kp.ori = dominant_orientation(&mag_img, &ang_img, kp.x, kp.y, kp.scale);
+        compute_descriptor(&mag_img, &ang_img, &mut kp);
         out.kp.push(kp);
     }
     out
@@ -617,9 +688,176 @@ const PS_DIST_TOL_A: f32 = 0.15;
 const PS_DIST_TOL_B: f32 = 2.5;
 const PS_ORI_TOL: f32 = 0.45;
 const PS_MIN_SEP: f32 = 3.0;
+const SE2_REPROJ_TOL: f32 = 2.5;
 
-fn desc_dist2(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
-    a.iter().zip(b.iter()).map(|(&ai, &bi)| (ai - bi) * (ai - bi)).sum()
+#[inline(always)]
+fn desc_dist2_scalar(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for lane in 0..8 {
+            let d = ca[lane] - cb[lane];
+            acc[lane] += d * d;
+        }
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn compute_nn_avx2(
+    probe: &[Keypoint],
+    reference: &[Keypoint],
+    ref_nn: &mut [usize],
+    ref_best: &mut [f32],
+    ref_second: &mut [f32],
+    probe_nn: &mut Vec<ProbeNn>,
+) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let sum128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(sum128);
+        let sums = _mm_add_ps(sum128, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, sums);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    let pn = probe.len();
+    let rn = reference.len();
+    let mut i = 0usize;
+    while i + 4 <= pn {
+        let p0 = probe[i].desc.as_ptr();
+        let p1 = probe[i + 1].desc.as_ptr();
+        let p2 = probe[i + 2].desc.as_ptr();
+        let p3 = probe[i + 3].desc.as_ptr();
+        let mut best = [f32::MAX; 4];
+        let mut second = [f32::MAX; 4];
+        let mut bj = [0usize; 4];
+
+        for j in 0..rn {
+            let r = reference[j].desc.as_ptr();
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut k = 0usize;
+            while k < DESC_DIM {
+                let rv = _mm256_loadu_ps(r.add(k));
+                let d0 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k)), rv);
+                let d1 = _mm256_sub_ps(_mm256_loadu_ps(p1.add(k)), rv);
+                let d2 = _mm256_sub_ps(_mm256_loadu_ps(p2.add(k)), rv);
+                let d3 = _mm256_sub_ps(_mm256_loadu_ps(p3.add(k)), rv);
+                a0 = _mm256_fmadd_ps(d0, d0, a0);
+                a1 = _mm256_fmadd_ps(d1, d1, a1);
+                a2 = _mm256_fmadd_ps(d2, d2, a2);
+                a3 = _mm256_fmadd_ps(d3, d3, a3);
+                k += 8;
+            }
+            let dists = [hsum256(a0), hsum256(a1), hsum256(a2), hsum256(a3)];
+            let mut rb = ref_best[j];
+            let mut rs = ref_second[j];
+            let mut rnn = ref_nn[j];
+            for t in 0..4 {
+                let d = dists[t];
+                if d < rb {
+                    rs = rb;
+                    rb = d;
+                    rnn = i + t;
+                } else if d < rs {
+                    rs = d;
+                }
+                if d < best[t] {
+                    second[t] = best[t];
+                    best[t] = d;
+                    bj[t] = j;
+                } else if d < second[t] {
+                    second[t] = d;
+                }
+            }
+            ref_best[j] = rb;
+            ref_second[j] = rs;
+            ref_nn[j] = rnn;
+        }
+        for t in 0..4 {
+            probe_nn.push(ProbeNn { bj: bj[t], best: best[t], second: second[t] });
+        }
+        i += 4;
+    }
+    while i < pn {
+        let p0 = probe[i].desc.as_ptr();
+        let mut best = f32::MAX;
+        let mut second = f32::MAX;
+        let mut bj = 0usize;
+        for j in 0..rn {
+            let r = reference[j].desc.as_ptr();
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut k = 0usize;
+            while k < DESC_DIM {
+                let d0 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k)), _mm256_loadu_ps(r.add(k)));
+                let d1 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k + 8)), _mm256_loadu_ps(r.add(k + 8)));
+                a0 = _mm256_fmadd_ps(d0, d0, a0);
+                a1 = _mm256_fmadd_ps(d1, d1, a1);
+                k += 16;
+            }
+            let d = hsum256(_mm256_add_ps(a0, a1));
+            if d < ref_best[j] {
+                ref_second[j] = ref_best[j];
+                ref_best[j] = d;
+                ref_nn[j] = i;
+            } else if d < ref_second[j] {
+                ref_second[j] = d;
+            }
+            if d < best {
+                second = best;
+                best = d;
+                bj = j;
+            } else if d < second {
+                second = d;
+            }
+        }
+        probe_nn.push(ProbeNn { bj, best, second });
+        i += 1;
+    }
+}
+
+fn compute_nn_scalar(
+    probe: &[Keypoint],
+    reference: &[Keypoint],
+    ref_nn: &mut [usize],
+    ref_best: &mut [f32],
+    ref_second: &mut [f32],
+    probe_nn: &mut Vec<ProbeNn>,
+) {
+    let pn = probe.len();
+    let rn = reference.len();
+    for i in 0..pn {
+        let mut best = f32::MAX;
+        let mut second = f32::MAX;
+        let mut bj = 0usize;
+        let pdesc = &probe[i].desc;
+        for j in 0..rn {
+            let d = desc_dist2_scalar(pdesc, &reference[j].desc);
+            if d < ref_best[j] {
+                ref_second[j] = ref_best[j];
+                ref_best[j] = d;
+                ref_nn[j] = i;
+            } else if d < ref_second[j] {
+                ref_second[j] = d;
+            }
+            if d < best {
+                second = best;
+                best = d;
+                bj = j;
+            } else if d < second {
+                second = d;
+            }
+        }
+        probe_nn.push(ProbeNn { bj, best, second });
+    }
 }
 
 fn ang_wrap(a: f32) -> f32 {
@@ -660,6 +898,82 @@ impl Zeroize for ProbeNn {
     }
 }
 
+fn kabsch_se2(corr: &[Corr], indices: &[usize]) -> Option<(f32, f32, f32)> {
+    let n = indices.len() as f32;
+    if indices.len() < 2 {
+        return None;
+    }
+    let (mut pmx, mut pmy, mut rmx, mut rmy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for &idx in indices {
+        pmx += corr[idx].px;
+        pmy += corr[idx].py;
+        rmx += corr[idx].rx;
+        rmy += corr[idx].ry;
+    }
+    pmx /= n;
+    pmy /= n;
+    rmx /= n;
+    rmy /= n;
+
+    let (mut c, mut s) = (0.0f32, 0.0f32);
+    for &idx in indices {
+        let px = corr[idx].px - pmx;
+        let py = corr[idx].py - pmy;
+        let rx = corr[idx].rx - rmx;
+        let ry = corr[idx].ry - rmy;
+        c += px * rx + py * ry;
+        s += px * ry - py * rx;
+    }
+    if c * c + s * s < 1e-6 {
+        return None;
+    }
+    let theta = s.atan2(c);
+    let ct = theta.cos();
+    let st = theta.sin();
+    let tx = rmx - (ct * pmx - st * pmy);
+    let ty = rmy - (st * pmx + ct * pmy);
+    Some((theta, tx, ty))
+}
+
+fn se2_inliers(corr: &[Corr], clique: &[usize]) -> i32 {
+    if clique.len() < 3 {
+        return clique.len() as i32;
+    }
+    let Some((theta0, tx0, ty0)) = kabsch_se2(corr, clique) else {
+        return 0;
+    };
+    let ct0 = theta0.cos();
+    let st0 = theta0.sin();
+    let loose2 = (SE2_REPROJ_TOL * 1.5) * (SE2_REPROJ_TOL * 1.5);
+    let mut refined = Zeroizing::new(Vec::with_capacity(clique.len()));
+    for &idx in clique {
+        let p = &corr[idx];
+        let ex = (ct0 * p.px - st0 * p.py + tx0) - p.rx;
+        let ey = (st0 * p.px + ct0 * p.py + ty0) - p.ry;
+        if ex * ex + ey * ey <= loose2 && ang_wrap(p.dori - theta0).abs() <= PS_ORI_TOL {
+            refined.push(idx);
+        }
+    }
+    let (theta, tx, ty) = if refined.len() >= 3 {
+        kabsch_se2(corr, &refined).unwrap_or((theta0, tx0, ty0))
+    } else {
+        (theta0, tx0, ty0)
+    };
+    let ct = theta.cos();
+    let st = theta.sin();
+    let tol2 = SE2_REPROJ_TOL * SE2_REPROJ_TOL;
+    let mut count = 0i32;
+    for &idx in clique {
+        let p = &corr[idx];
+        let ex = (ct * p.px - st * p.py + tx) - p.rx;
+        let ey = (st * p.px + ct * p.py + ty) - p.ry;
+        if ex * ex + ey * ey <= tol2 && ang_wrap(p.dori - theta).abs() <= PS_ORI_TOL {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Geometric inlier count of `probe` vs `reference`.
 pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     if probe.kp.is_empty() || reference.kp.is_empty() {
@@ -670,34 +984,51 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
 
     let mut ref_nn = Zeroizing::new(vec![0usize; rn]);
     let mut ref_best = Zeroizing::new(vec![f32::MAX; rn]);
+    let mut ref_second = Zeroizing::new(vec![f32::MAX; rn]);
     let mut probe_nn = Zeroizing::new(Vec::with_capacity(pn));
-    for i in 0..pn {
-        let mut best = f32::MAX;
-        let mut second = f32::MAX;
-        let mut bj = 0usize;
-        for j in 0..rn {
-            let d = desc_dist2(&probe.kp[i].desc, &reference.kp[j].desc);
-            if d < ref_best[j] {
-                ref_best[j] = d;
-                ref_nn[j] = i;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            unsafe {
+                compute_nn_avx2(
+                    &probe.kp,
+                    &reference.kp,
+                    &mut ref_nn,
+                    &mut ref_best,
+                    &mut ref_second,
+                    &mut probe_nn,
+                );
             }
-            if d < best {
-                second = best;
-                best = d;
-                bj = j;
-            } else if d < second {
-                second = d;
-            }
+        } else {
+            compute_nn_scalar(
+                &probe.kp,
+                &reference.kp,
+                &mut ref_nn,
+                &mut ref_best,
+                &mut ref_second,
+                &mut probe_nn,
+            );
         }
-        probe_nn.push(ProbeNn { bj, best, second });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        compute_nn_scalar(
+            &probe.kp,
+            &reference.kp,
+            &mut ref_nn,
+            &mut ref_best,
+            &mut ref_second,
+            &mut probe_nn,
+        );
     }
 
+    let ratio2 = PS_RATIO * PS_RATIO;
     let mut corr: Zeroizing<Vec<Corr>> = Zeroizing::new(Vec::new());
     for (i, &ProbeNn { bj, best, second }) in probe_nn.iter().enumerate() {
         if ref_nn[bj] != i {
             continue;
         }
-        if best < PS_RATIO * PS_RATIO * second {
+        if best < ratio2 * second && ref_best[bj] < ratio2 * ref_second[bj] {
             corr.push(Corr {
                 px: probe.kp[i].x,
                 py: probe.kp[i].y,
@@ -712,24 +1043,34 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
         return 0;
     }
 
-    // Pairwise compatibility: distance preservation + consistent rotation.
+    // Pairwise compatibility: distance preservation + consistent SE(2) rotation.
+    let min_sep2 = PS_MIN_SEP * PS_MIN_SEP;
     let mut comp = Zeroizing::new(vec![0u8; m * m]);
     let mut deg = Zeroizing::new(vec![0i32; m]);
     for i in 0..m {
         for j in i + 1..m {
             let pdx = corr[i].px - corr[j].px;
             let pdy = corr[i].py - corr[j].py;
+            let dp2 = pdx * pdx + pdy * pdy;
+            if dp2 < min_sep2 {
+                continue;
+            }
             let rdx = corr[i].rx - corr[j].rx;
             let rdy = corr[i].ry - corr[j].ry;
-            let dp = (pdx * pdx + pdy * pdy).sqrt();
-            let dr = (rdx * rdx + rdy * rdy).sqrt();
-            if dp >= PS_MIN_SEP && dr >= PS_MIN_SEP {
-                let tol = PS_DIST_TOL_A * dp.max(dr) + PS_DIST_TOL_B;
+            let dr2 = rdx * rdx + rdy * rdy;
+            if dr2 < min_sep2 {
+                continue;
+            }
+            let dp = dp2.sqrt();
+            let dr = dr2.sqrt();
+            let dmax = dp.max(dr);
+            let tol = PS_DIST_TOL_A * dmax + PS_DIST_TOL_B;
+            if (dp - dr).abs() <= tol
+                && ang_wrap(corr[i].dori - corr[j].dori).abs() <= PS_ORI_TOL
+            {
                 let vec_rot = ang_wrap(rdy.atan2(rdx) - pdy.atan2(pdx));
-                let vec_tol = PS_ORI_TOL + (PS_DIST_TOL_B / dp.max(dr)).atan();
-                if (dp - dr).abs() <= tol
-                    && ang_wrap(corr[i].dori - corr[j].dori).abs() <= PS_ORI_TOL
-                    && ang_wrap(vec_rot - corr[i].dori).abs() <= vec_tol
+                let vec_tol = PS_ORI_TOL + (PS_DIST_TOL_B / dmax).atan();
+                if ang_wrap(vec_rot - corr[i].dori).abs() <= vec_tol
                     && ang_wrap(vec_rot - corr[j].dori).abs() <= vec_tol
                 {
                     comp[i * m + j] = 1;
@@ -741,7 +1082,7 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
         }
     }
 
-    // Greedy max-clique from each seed node.
+    // Greedy max-clique from each seed node + global SE(2) Kabsch verification.
     let mut clique: Zeroizing<Vec<usize>> = Zeroizing::new(Vec::with_capacity(m));
     let mut best_inliers = 0i32;
     for s in 0..m {
@@ -761,8 +1102,12 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
                 }
             }
         }
-        if clique.len() as i32 > best_inliers {
-            best_inliers = clique.len() as i32;
+        if clique.len() as i32 <= best_inliers {
+            continue;
+        }
+        let inliers = se2_inliers(&corr, &clique);
+        if inliers > best_inliers {
+            best_inliers = inliers;
         }
     }
     best_inliers
@@ -877,5 +1222,104 @@ mod matching_tests {
                 .collect(),
         };
         assert!(match_features(&probe, &reflected) < 5);
+    }
+
+    #[test]
+    fn rejects_non_rigid_warped_cliques_and_asymmetric_ambiguity() {
+        let probe = grid(0.0, 0.0, 0);
+
+        // Genuine rigid transform + realistic 5% skin stretch + 1px jitter must still match strongly.
+        let elastic_genuine = Features {
+            kp: probe
+                .kp
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let cx = (p.x - 23.0) * 1.04;
+                    let cy = (p.y - 23.0) * 0.97;
+                    let th = 0.35f32;
+                    let jx = if i % 2 == 0 { 0.6 } else { -0.6 };
+                    let jy = if i % 3 == 0 { -0.5 } else { 0.5 };
+                    Keypoint {
+                        x: 25.0 + cx * th.cos() - cy * th.sin() + jx,
+                        y: 26.0 + cx * th.sin() + cy * th.cos() + jy,
+                        ori: (p.ori + th).rem_euclid(std::f32::consts::TAU),
+                        ..*p
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(match_features(&probe, &elastic_genuine), 16);
+
+        // Strong anisotropic scale/shear fails a global SE(2) rigid fit.
+        let warped = Features {
+            kp: probe
+                .kp
+                .iter()
+                .map(|p| Keypoint {
+                    x: p.x * 1.35 + p.y * 0.30,
+                    y: p.y * 0.72,
+                    ..*p
+                })
+                .collect(),
+        };
+        assert!(match_features(&probe, &warped) < 5);
+
+        // Asymmetric ambiguity: identical probe descriptors matched against distinct reference.
+        let mut same_probe = grid(0.0, 0.0, 0);
+        for p in &mut same_probe.kp {
+            p.desc = [0.0; DESC_DIM];
+            p.desc[0] = 1.0;
+        }
+        assert_eq!(match_features(&same_probe, &probe), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_nn_matches_scalar_nn_including_tail() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        let mut probe = grid(0.0, 0.0, 0);
+        let mut reference = grid(3.0, -2.0, 0);
+        // Exercise both 4-wide main loop and non-multiple-of-4 tail (13 vs 15).
+        probe.kp.truncate(13);
+        reference.kp.truncate(15);
+        for (idx, kp) in reference.kp.iter_mut().enumerate() {
+            kp.desc[(idx * 7 + 3) % DESC_DIM] += 0.15;
+        }
+
+        let rn = reference.kp.len();
+        let (mut r_nn_s, mut r_b_s, mut r_s_s, mut p_nn_s) = (
+            vec![0usize; rn],
+            vec![f32::MAX; rn],
+            vec![f32::MAX; rn],
+            Vec::new(),
+        );
+        compute_nn_scalar(&probe.kp, &reference.kp, &mut r_nn_s, &mut r_b_s, &mut r_s_s, &mut p_nn_s);
+
+        let (mut r_nn_a, mut r_b_a, mut r_s_a, mut p_nn_a) = (
+            vec![0usize; rn],
+            vec![f32::MAX; rn],
+            vec![f32::MAX; rn],
+            Vec::new(),
+        );
+        unsafe {
+            compute_nn_avx2(&probe.kp, &reference.kp, &mut r_nn_a, &mut r_b_a, &mut r_s_a, &mut p_nn_a);
+        }
+
+        assert_eq!(r_nn_s, r_nn_a);
+        assert_eq!(p_nn_s.len(), p_nn_a.len());
+        for j in 0..rn {
+            assert!((r_b_s[j] - r_b_a[j]).abs() < 1e-5);
+            assert!((r_s_s[j] - r_s_a[j]).abs() < 1e-5);
+        }
+        for i in 0..p_nn_s.len() {
+            assert_eq!(p_nn_s[i].bj, p_nn_a[i].bj);
+            assert!((p_nn_s[i].best - p_nn_a[i].best).abs() < 1e-5);
+            assert!((p_nn_s[i].second - p_nn_a[i].second).abs() < 1e-5);
+        }
     }
 }
