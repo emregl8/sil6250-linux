@@ -7,8 +7,13 @@ use sil6250::{proto, psk, Features};
 fuzz_target!(|data: &[u8]| {
     if let Some(features) = Features::deserialize(data) {
         assert!(Features::deserialize(&features.serialize()).is_some());
+        let score = sil6250::sift::match_features(&features, &features);
+        assert!((0..=200).contains(&score));
     }
     let _ = proto::parse_frame(data);
+    if data.len() >= 3 {
+        let _ = proto::parse_rx_response(data, data[1], data[2]);
+    }
     let _ = psk::client_psk_identity(data);
     let _ = psk::key_id_from_response(data);
     let _ = psk::is_set_psk_ack(data);
