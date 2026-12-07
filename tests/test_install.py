@@ -68,6 +68,7 @@ class InstallerTests(unittest.TestCase):
         text = override.read_text()
         for line in [
             "LD_LIBRARY_PATH=/usr/local/lib/sil6250",
+            "Environment=LD_BIND_NOW=1",
             "Environment=SIL6250_PSK_MODE=provision",
             "NoNewPrivileges=yes",
             "MemoryDenyWriteExecute=yes",
@@ -88,6 +89,7 @@ class InstallerTests(unittest.TestCase):
             "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
             "SystemCallArchitectures=native",
+            "SystemCallFilter=~@privileged ~@resources",
             "IPAddressDeny=any",
             "UMask=0077",
             "LimitCORE=0",

@@ -74,6 +74,7 @@ def main():
         dropin.write_text(
             '[Service]\n'
             'Environment=LD_LIBRARY_PATH=/' + str(library_path) + '\n'
+            'Environment=LD_BIND_NOW=1\n'
             'Environment=SIL6250_PSK_MODE=provision\n'
             'NoNewPrivileges=yes\n'
             'MemoryDenyWriteExecute=yes\n'
@@ -94,6 +95,7 @@ def main():
             'RestrictSUIDSGID=yes\n'
             'LockPersonality=yes\n'
             'SystemCallArchitectures=native\n'
+            'SystemCallFilter=~@privileged ~@resources\n'
             'IPAddressDeny=any\n'
             'UMask=0077\n'
             'LimitCORE=0\n'

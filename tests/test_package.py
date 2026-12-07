@@ -98,6 +98,7 @@ class PackageTests(unittest.TestCase):
         dropin = unpacked / 'usr/lib/systemd/system/fprintd.service.d/60-sil6250.conf'
         dropin_text = dropin.read_text()
         for line in [
+            'Environment=LD_BIND_NOW=1',
             'NoNewPrivileges=yes',
             'MemoryDenyWriteExecute=yes',
             'DevicePolicy=closed',
@@ -117,6 +118,7 @@ class PackageTests(unittest.TestCase):
             'RestrictSUIDSGID=yes',
             'LockPersonality=yes',
             'SystemCallArchitectures=native',
+            'SystemCallFilter=~@privileged ~@resources',
             'IPAddressDeny=any',
             'UMask=0077',
             'LimitCORE=0',

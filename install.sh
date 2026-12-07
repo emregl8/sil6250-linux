@@ -44,6 +44,7 @@ stage_userspace() (
     cat > "$temporary/etc/systemd/system/fprintd.service.d/60-sil6250.conf" <<EOF
 [Service]
 Environment=LD_LIBRARY_PATH=$library_dir
+Environment=LD_BIND_NOW=1
 Environment=SIL6250_PSK_MODE=provision
 NoNewPrivileges=yes
 MemoryDenyWriteExecute=yes
@@ -64,6 +65,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+SystemCallFilter=~@privileged ~@resources
 IPAddressDeny=any
 UMask=0077
 LimitCORE=0
