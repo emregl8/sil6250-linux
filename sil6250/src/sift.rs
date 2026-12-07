@@ -12,6 +12,7 @@
 //! Accept fingerprint match when `ps_verify` returns ≥ 5 inliers.
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::matcher::{Frame, PM_H, PM_N, PM_W};
@@ -241,26 +242,103 @@ mod serialization_tests {
 
 // ---- Gaussian blur (zero-clamped border) -----------------------------------
 
-fn gaussian_blur_with_tmp(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gaussian_blur_avx2(
     inp: &[f32; PM_N],
     out: &mut [f32; PM_N],
     tmp: &mut [f32; PM_N],
-    sigma: f32,
+    k: &[f32; 64],
+    r: usize,
+    klen: usize,
 ) {
-    let r = (3.0f32 * sigma + 0.5) as usize;
-    let r = r.clamp(1, 31);
-    let klen = 2 * r + 1;
-    let mut k = [0f32; 64];
-    let mut ksum = 0.0f32;
-    for i in 0..klen {
-        let x = (i as f32 - r as f32) / sigma;
-        k[i] = (-0.5 * x * x).exp();
-        ksum += k[i];
-    }
-    for i in 0..klen {
-        k[i] /= ksum;
+    use std::arch::x86_64::*;
+
+    const _: () = assert!(PM_W == 64);
+
+    // Horizontal pass: pad row borders once, then accumulate all 64 pixels in 8 YMM registers.
+    let mut padded = Zeroizing::new([0.0f32; PM_W + 64]);
+    for y in 0..PM_H {
+        let src = &inp[y * PM_W..(y + 1) * PM_W];
+        padded[..r].fill(src[0]);
+        padded[r..r + PM_W].copy_from_slice(src);
+        padded[r + PM_W..r + PM_W + r].fill(src[PM_W - 1]);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut a4 = _mm256_setzero_ps();
+        let mut a5 = _mm256_setzero_ps();
+        let mut a6 = _mm256_setzero_ps();
+        let mut a7 = _mm256_setzero_ps();
+        let base = padded.as_ptr();
+        for i in 0..klen {
+            let kv = _mm256_set1_ps(k[i]);
+            let p = base.add(i);
+            // Separate mul + add (no FMA) preserves exact IEEE-754 parity with scalar.
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(kv, _mm256_loadu_ps(p)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(24))));
+            a4 = _mm256_add_ps(a4, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(32))));
+            a5 = _mm256_add_ps(a5, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(40))));
+            a6 = _mm256_add_ps(a6, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(48))));
+            a7 = _mm256_add_ps(a7, _mm256_mul_ps(kv, _mm256_loadu_ps(p.add(56))));
+        }
+        let dst = tmp.as_mut_ptr().add(y * PM_W);
+        _mm256_storeu_ps(dst, a0);
+        _mm256_storeu_ps(dst.add(8), a1);
+        _mm256_storeu_ps(dst.add(16), a2);
+        _mm256_storeu_ps(dst.add(24), a3);
+        _mm256_storeu_ps(dst.add(32), a4);
+        _mm256_storeu_ps(dst.add(40), a5);
+        _mm256_storeu_ps(dst.add(48), a6);
+        _mm256_storeu_ps(dst.add(56), a7);
     }
 
+    // Vertical pass: keep an entire 64-float row in 8 YMM registers across klen taps.
+    for y in 0..PM_H {
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut a4 = _mm256_setzero_ps();
+        let mut a5 = _mm256_setzero_ps();
+        let mut a6 = _mm256_setzero_ps();
+        let mut a7 = _mm256_setzero_ps();
+        for i in 0..klen {
+            let kv = _mm256_set1_ps(k[i]);
+            let yi = (y as i32 + i as i32 - r as i32).clamp(0, PM_H as i32 - 1) as usize;
+            let row = tmp.as_ptr().add(yi * PM_W);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(kv, _mm256_loadu_ps(row)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(24))));
+            a4 = _mm256_add_ps(a4, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(32))));
+            a5 = _mm256_add_ps(a5, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(40))));
+            a6 = _mm256_add_ps(a6, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(48))));
+            a7 = _mm256_add_ps(a7, _mm256_mul_ps(kv, _mm256_loadu_ps(row.add(56))));
+        }
+        let dst = out.as_mut_ptr().add(y * PM_W);
+        _mm256_storeu_ps(dst, a0);
+        _mm256_storeu_ps(dst.add(8), a1);
+        _mm256_storeu_ps(dst.add(16), a2);
+        _mm256_storeu_ps(dst.add(24), a3);
+        _mm256_storeu_ps(dst.add(32), a4);
+        _mm256_storeu_ps(dst.add(40), a5);
+        _mm256_storeu_ps(dst.add(48), a6);
+        _mm256_storeu_ps(dst.add(56), a7);
+    }
+}
+
+fn gaussian_blur_scalar(
+    inp: &[f32; PM_N],
+    out: &mut [f32; PM_N],
+    tmp: &mut [f32; PM_N],
+    k: &[f32; 64],
+    r: usize,
+    klen: usize,
+) {
     // Horizontal pass: separate interior (no border clamping) from edges.
     for y in 0..PM_H {
         let src = &inp[y * PM_W..(y + 1) * PM_W];
@@ -308,6 +386,42 @@ fn gaussian_blur_with_tmp(
             }
         }
     }
+}
+
+fn gaussian_blur_kernel(sigma: f32) -> ([f32; 64], usize, usize) {
+    let r = (3.0f32 * sigma + 0.5) as usize;
+    let r = r.clamp(1, 31);
+    let klen = 2 * r + 1;
+    let mut k = [0f32; 64];
+    let mut ksum = 0.0f32;
+    for i in 0..klen {
+        let x = (i as f32 - r as f32) / sigma;
+        k[i] = (-0.5 * x * x).exp();
+        ksum += k[i];
+    }
+    for i in 0..klen {
+        k[i] /= ksum;
+    }
+    (k, r, klen)
+}
+
+fn gaussian_blur_with_tmp(
+    inp: &[f32; PM_N],
+    out: &mut [f32; PM_N],
+    tmp: &mut [f32; PM_N],
+    sigma: f32,
+) {
+    let (k, r, klen) = gaussian_blur_kernel(sigma);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe {
+            gaussian_blur_avx2(inp, out, tmp, &k, r, klen);
+        }
+        return;
+    }
+
+    gaussian_blur_scalar(inp, out, tmp, &k, r, klen);
 }
 
 // ---- Gradient (central difference) -----------------------------------------
@@ -365,9 +479,6 @@ struct ExtractScratch {
     a: [f32; PM_N],
     b: [f32; PM_N],
     c: [f32; PM_N],
-    ta: [f32; PM_N],
-    tb: [f32; PM_N],
-    tc: [f32; PM_N],
     resp: [f32; PM_N],
     ori_bin: [u8; PM_N],
 }
@@ -382,9 +493,6 @@ impl ExtractScratch {
             a: [0.0; PM_N],
             b: [0.0; PM_N],
             c: [0.0; PM_N],
-            ta: [0.0; PM_N],
-            tb: [0.0; PM_N],
-            tc: [0.0; PM_N],
             resp: [0.0; PM_N],
             ori_bin: [0; PM_N],
         }
@@ -400,9 +508,6 @@ impl Drop for ExtractScratch {
         self.a.zeroize();
         self.b.zeroize();
         self.c.zeroize();
-        self.ta.zeroize();
-        self.tb.zeroize();
-        self.tc.zeroize();
         self.resp.zeroize();
         self.ori_bin.zeroize();
     }
@@ -424,14 +529,15 @@ fn detect_scale(
         ws.c[i] = ws.gy[i] * ws.gy[i];
     }
 
-    gaussian_blur_with_tmp(&ws.a, &mut ws.ta, &mut ws.tmp, 1.5 * sigma);
-    gaussian_blur_with_tmp(&ws.b, &mut ws.tb, &mut ws.tmp, 1.5 * sigma);
-    gaussian_blur_with_tmp(&ws.c, &mut ws.tc, &mut ws.tmp, 1.5 * sigma);
+    // Reuse sm/gx/gy as smoothed structure-tensor buffers (ta/tb/tc).
+    gaussian_blur_with_tmp(&ws.a, &mut ws.sm, &mut ws.tmp, 1.5 * sigma);
+    gaussian_blur_with_tmp(&ws.b, &mut ws.gx, &mut ws.tmp, 1.5 * sigma);
+    gaussian_blur_with_tmp(&ws.c, &mut ws.gy, &mut ws.tmp, 1.5 * sigma);
 
     let mut maxr = 0.0f32;
     for i in 0..PM_N {
-        let det = ws.ta[i] * ws.tc[i] - ws.tb[i] * ws.tb[i];
-        let tr = ws.ta[i] + ws.tc[i];
+        let det = ws.sm[i] * ws.gy[i] - ws.gx[i] * ws.gx[i];
+        let tr = ws.sm[i] + ws.gy[i];
         ws.resp[i] = det - HARRIS_K * tr * tr;
         if ws.resp[i] > maxr {
             maxr = ws.resp[i];
@@ -591,8 +697,10 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
     let dy_max = radius.min(PM_H as i32 - 1 - yi);
     let dx_min = (-radius).max(-xi);
     let dx_max = radius.min(PM_W as i32 - 1 - xi);
-    let expden = 2.0 * (0.5 * PS_D as f32).powi(2);
+    let inv_expden = 1.0f32 / (2.0 * (0.5 * PS_D as f32) * (0.5 * PS_D as f32)); // exact 0.125
     let half_span = (PS_D as f32 * 0.5 + 0.5) * cell; // 2.5 * cell
+    let dx_min_f = dx_min as f32;
+    let dx_max_f = dx_max as f32;
 
     for dy in dy_min..=dy_max {
         let row = (yi + dy) as usize * PM_W;
@@ -601,22 +709,32 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
         let ct_dy = ct * dyf;
 
         // Analytically narrow dx to the rotated [-2.5*cell, 2.5*cell]^2 square
-        // with +/-1 conservative margin; exact cbx/cby bounds still run below.
+        // without calling libm floorf/ceilf; exact cbx/cby bounds still run below.
         let mut r_dx_min = dx_min;
         let mut r_dx_max = dx_max;
         if ct.abs() > 1e-6 {
             let t0 = (-half_span - st_dy) / ct;
             let t1 = (half_span - st_dy) / ct;
-            r_dx_min = r_dx_min.max(t0.min(t1).floor() as i32 - 1);
-            r_dx_max = r_dx_max.min(t0.max(t1).ceil() as i32 + 1);
+            let lo = t0.min(t1);
+            let hi = t0.max(t1);
+            if lo > dx_max_f + 1.0 || hi < dx_min_f - 1.0 {
+                continue;
+            }
+            r_dx_min = r_dx_min.max((lo.clamp(dx_min_f, dx_max_f) as i32) - 2);
+            r_dx_max = r_dx_max.min((hi.clamp(dx_min_f, dx_max_f) as i32) + 2);
         } else if st_dy.abs() >= half_span + 1.0 {
             continue;
         }
         if st.abs() > 1e-6 {
             let t0 = (-half_span - ct_dy) / (-st);
             let t1 = (half_span - ct_dy) / (-st);
-            r_dx_min = r_dx_min.max(t0.min(t1).floor() as i32 - 1);
-            r_dx_max = r_dx_max.min(t0.max(t1).ceil() as i32 + 1);
+            let lo = t0.min(t1);
+            let hi = t0.max(t1);
+            if lo > dx_max_f + 1.0 || hi < dx_min_f - 1.0 {
+                continue;
+            }
+            r_dx_min = r_dx_min.max((lo.clamp(dx_min_f, dx_max_f) as i32) - 2);
+            r_dx_max = r_dx_max.min((hi.clamp(dx_min_f, dx_max_f) as i32) + 2);
         } else if ct_dy.abs() >= half_span + 1.0 {
             continue;
         }
@@ -630,12 +748,12 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
             let ry = (-st * dxf + ct_dy) / cell;
             let cbx = rx + PS_D as f32 * 0.5 - 0.5;
             let cby = ry + PS_D as f32 * 0.5 - 0.5;
-            if cbx <= -1.0 || cbx >= PS_D as f32 || cby <= -1.0 || cby >= PS_D as f32 {
+            if !(cbx > -1.0 && cbx < PS_D as f32 && cby > -1.0 && cby < PS_D as f32) {
                 continue;
             }
 
             let idx = row + (xi + dx) as usize;
-            let w = (-(rx * rx + ry * ry) / expden).exp();
+            let w = (-(rx * rx + ry * ry) * inv_expden).exp();
             let mut ang = ang_img[idx] - kp.ori;
             while ang < 0.0 {
                 ang += 2.0 * PI;
@@ -646,32 +764,52 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
             let obin = ang / (2.0 * PI) * PS_OBINS as f32;
             let wmag = w * mag_img[idx];
 
-            let x0 = cbx.floor() as i32;
-            let y0 = cby.floor() as i32;
-            let o0 = obin.floor() as i32;
+            // Exact floor without calling libm floorf: cbx,cby in (-1,4), obin >= 0.
+            let x0 = if cbx < 0.0 { -1i32 } else { cbx as i32 };
+            let y0 = if cby < 0.0 { -1i32 } else { cby as i32 };
+            let o0 = obin as i32;
             let fx = cbx - x0 as f32;
             let fy = cby - y0 as f32;
             let fo = obin - o0 as f32;
             let o_a = (o0 & 7) as usize;
             let o_b = ((o0 + 1) & 7) as usize;
             let wo0 = 1.0 - fo;
+            let fx0 = 1.0 - fx;
+            let fy0 = 1.0 - fy;
 
-            for iy in 0..=1i32 {
-                let yy = y0 + iy;
-                if yy < 0 || yy >= PS_D as i32 {
-                    continue;
+            if (0..PS_D as i32).contains(&y0) {
+                let hy = &mut hist[y0 as usize];
+                let wmy = wmag * fy0;
+                if (0..PS_D as i32).contains(&x0) {
+                    let hx = &mut hy[x0 as usize];
+                    let w = wmy * fx0;
+                    hx[o_a] += w * wo0;
+                    hx[o_b] += w * fo;
                 }
-                let wy = if iy == 1 { fy } else { 1.0 - fy };
-                let hy = &mut hist[yy as usize];
-                for ix in 0..=1i32 {
-                    let xx = x0 + ix;
-                    if xx < 0 || xx >= PS_D as i32 {
-                        continue;
-                    }
-                    let wx = if ix == 1 { fx } else { 1.0 - fx };
-                    let hx = &mut hy[xx as usize];
-                    hx[o_a] += wmag * wy * wx * wo0;
-                    hx[o_b] += wmag * wy * wx * fo;
+                let x1 = x0 + 1;
+                if (0..PS_D as i32).contains(&x1) {
+                    let hx = &mut hy[x1 as usize];
+                    let w = wmy * fx;
+                    hx[o_a] += w * wo0;
+                    hx[o_b] += w * fo;
+                }
+            }
+            let y1 = y0 + 1;
+            if (0..PS_D as i32).contains(&y1) {
+                let hy = &mut hist[y1 as usize];
+                let wmy = wmag * fy;
+                if (0..PS_D as i32).contains(&x0) {
+                    let hx = &mut hy[x0 as usize];
+                    let w = wmy * fx0;
+                    hx[o_a] += w * wo0;
+                    hx[o_b] += w * fo;
+                }
+                let x1 = x0 + 1;
+                if (0..PS_D as i32).contains(&x1) {
+                    let hx = &mut hy[x1 as usize];
+                    let w = wmy * fx;
+                    hx[o_a] += w * wo0;
+                    hx[o_b] += w * fo;
                 }
             }
         }
@@ -781,12 +919,15 @@ pub fn extract(f: &Frame) -> Features {
         ws.ori_bin[i] = ((pos_ang / (2.0 * PI) * ORI_BINS as f32) as usize).min(ORI_BINS - 1) as u8;
     }
 
-    let ori_luts = [
-        OriLut::new(SCALES[0]),
-        OriLut::new(SCALES[1]),
-        OriLut::new(SCALES[2]),
-        OriLut::new(SCALES[3]),
-    ];
+    static ORI_LUTS: OnceLock<[OriLut; 4]> = OnceLock::new();
+    let ori_luts = ORI_LUTS.get_or_init(|| {
+        [
+            OriLut::new(SCALES[0]),
+            OriLut::new(SCALES[1]),
+            OriLut::new(SCALES[2]),
+            OriLut::new(SCALES[3]),
+        ]
+    });
 
     let mut out = Features::new();
     for i in 0..nk {
@@ -798,7 +939,7 @@ pub fn extract(f: &Frame) -> Features {
             ori: 0.0,
             desc: [0.0; DESC_DIM],
         };
-        kp.ori = dominant_orientation(&ws.a, &ws.ori_bin, kp.x, kp.y, kp.scale, &ori_luts);
+        kp.ori = dominant_orientation(&ws.a, &ws.ori_bin, kp.x, kp.y, kp.scale, ori_luts);
         compute_descriptor(&ws.a, &ws.b, &mut kp);
         out.kp.push(kp);
     }
@@ -1955,5 +2096,41 @@ mod matching_tests {
             kp.desc = [f32::MAX; DESC_DIM];
         }
         assert_eq!(match_features(&grid(0.0, 0.0, 0), &extreme), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_gaussian_blur_matches_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 0x51a7_c0de_u32;
+        let mut inp = [0.0f32; PM_N];
+        for px in &mut inp {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *px = ((state & 0xfff) as f32) * 0.01 - 20.0;
+        }
+        for sigma in [1.0f32, 1.2, 1.8, 2.2, 3.0, 4.5, 10.5] {
+            let (k, r, klen) = gaussian_blur_kernel(sigma);
+            let mut out_s = [0.0f32; PM_N];
+            let mut tmp_s = [0.0f32; PM_N];
+            let mut out_a = [0.0f32; PM_N];
+            let mut tmp_a = [0.0f32; PM_N];
+            gaussian_blur_scalar(&inp, &mut out_s, &mut tmp_s, &k, r, klen);
+            unsafe {
+                gaussian_blur_avx2(&inp, &mut out_a, &mut tmp_a, &k, r, klen);
+            }
+            for i in 0..PM_N {
+                assert_eq!(
+                    out_s[i].to_bits(),
+                    out_a[i].to_bits(),
+                    "sigma={sigma} pixel={i}: scalar={} avx2={}",
+                    out_s[i],
+                    out_a[i]
+                );
+            }
+        }
     }
 }
