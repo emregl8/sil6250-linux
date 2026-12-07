@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..635ede21
+index 00000000..1cc4e479
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1207 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -26,6 +26,11 @@ index 00000000..635ede21
 +#define MAX_POOR_SCANS 8
 +#define VERIFY_SCANS 3
 +#define VERIFY_RETRY_SECONDS 8
++#define MAX_IDENTIFY_PRINTS 64
++#define MAX_CONSECUTIVE_FAILURES 5
++#define LOCKOUT_SECONDS 30
++#define FRAME_HASH_LEN 32
++#define REPLAY_CACHE_SLOTS 32
 +#define REOPEN_ATTEMPTS 5
 +#define RESUME_REOPEN_ATTEMPTS 15
 +#define IO_CONTROL_TIMEOUT_MS 15000
@@ -71,6 +76,11 @@ index 00000000..635ede21
 +  gboolean      suspend_ack_sent;
 +  guint64       suspend_gen;
 +  GCancellable *scan_cancellable;
++  guint         consecutive_failures;
++  gint64        lockout_until_us;
++  guint         replay_hash_count;
++  guint         replay_hash_next;
++  guint8        replay_hashes[REPLAY_CACHE_SLOTS][FRAME_HASH_LEN];
 +} FpiDeviceSil6250;
 +
 +typedef struct _FpiDeviceSil6250Class
@@ -105,6 +115,7 @@ index 00000000..635ede21
 +  GByteArray *gallery;
 +  gboolean matched;
 +  gboolean retry_error;
++  gboolean replay_rejected;
 +  gint match_index;
 +} OperationResult;
 +
@@ -237,6 +248,75 @@ index 00000000..635ede21
 +scan_cancelled (void *cancellable)
 +{
 +  return g_cancellable_is_cancelled (cancellable);
++}
++
++static gboolean
++ct_memeq (const guint8 *a, const guint8 *b, gsize len)
++{
++  guint8 diff = 0;
++
++  for (gsize i = 0; i < len; i++)
++    diff |= (guint8) (a[i] ^ b[i]);
++  return diff == 0;
++}
++
++/* Reject an exact byte-for-byte replay of any of the last REPLAY_CACHE_SLOTS
++ * valid verify/identify frames (e.g. frozen RX SRAM or A-B-A bus replay) while
++ * retaining only irreversible 32-byte SHA-256 digests in memory. */
++static gboolean
++check_and_record_frame_hash (FpiDeviceSil6250 *self,
++                             const guint8     *raw,
++                             gsize             raw_len)
++{
++  g_autoptr(GChecksum) csum = g_checksum_new (G_CHECKSUM_SHA256);
++  guint8 digest[FRAME_HASH_LEN];
++  gsize digest_len = sizeof digest;
++  gboolean replayed = FALSE;
++
++  g_checksum_update (csum, raw, (gssize) raw_len);
++  g_checksum_get_digest (csum, digest, &digest_len);
++  if (digest_len != sizeof digest)
++    {
++      explicit_bzero (digest, sizeof digest);
++      return TRUE;
++    }
++
++  g_mutex_lock (&self->state_lock);
++  for (guint i = 0; i < self->replay_hash_count; i++)
++    replayed |= ct_memeq (self->replay_hashes[i], digest, sizeof digest);
++  if (!replayed)
++    {
++      memcpy (self->replay_hashes[self->replay_hash_next], digest, sizeof digest);
++      self->replay_hash_next = (self->replay_hash_next + 1) % REPLAY_CACHE_SLOTS;
++      if (self->replay_hash_count < REPLAY_CACHE_SLOTS)
++        self->replay_hash_count++;
++    }
++  g_mutex_unlock (&self->state_lock);
++
++  explicit_bzero (digest, sizeof digest);
++  return replayed;
++}
++
++static void
++record_auth_outcome (FpiDeviceSil6250 *self, gboolean matched)
++{
++  g_mutex_lock (&self->state_lock);
++  if (matched)
++    {
++      self->consecutive_failures = 0;
++      self->lockout_until_us = 0;
++    }
++  else
++    {
++      self->consecutive_failures++;
++      if (self->consecutive_failures >= MAX_CONSECUTIVE_FAILURES)
++        {
++          self->consecutive_failures = 0;
++          self->lockout_until_us = g_get_monotonic_time () +
++                                   (gint64) LOCKOUT_SECONDS * G_USEC_PER_SEC;
++        }
++    }
++  g_mutex_unlock (&self->state_lock);
 +}
 +
 +typedef struct
@@ -537,10 +617,22 @@ index 00000000..635ede21
 +          sil6250_engine_wait_lift (engine, 4000);
 +          continue;
 +        }
-+      poor_scans = 0;
 +
 +      if (op->kind != OP_ENROLL)
 +        {
++          if (check_and_record_frame_hash (self, raw, sizeof raw))
++            {
++              explicit_bzero (raw, sizeof raw);
++              if (++poor_scans >= MAX_POOR_SCANS)
++                {
++                  result->retry_error = TRUE;
++                  result->replay_rejected = TRUE;
++                  goto out;
++                }
++              sil6250_engine_wait_lift (engine, 4000);
++              continue;
++            }
++          poor_scans = 0;
 +          FpiDeviceAction action = op->kind == OP_VERIFY ?
 +                                   FPI_DEVICE_ACTION_VERIFY : FPI_DEVICE_ACTION_IDENTIFY;
 +          queue_finger_status (task, action, FP_FINGER_STATUS_PRESENT,
@@ -556,7 +648,7 @@ index 00000000..635ede21
 +          if (op->kind == OP_VERIFY)
 +            {
 +              gint matched = sil6250_probe_matches (probe, op->gallery, MATCH_THRESHOLD);
-+              fp_dbg ("scan quality %.3f, verify match %d", quality, matched);
++              fp_dbg ("verify scan completed");
 +              if (matched < 0)
 +                {
 +                  g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
@@ -572,11 +664,12 @@ index 00000000..635ede21
 +          else
 +            {
 +              gint best_score = MATCH_THRESHOLD - 1;
++              gint best_index = -1;
++              gboolean ambiguous = FALSE;
 +              for (guint i = 0; i < op->galleries->len; i++)
 +                {
 +                  Sil6250Gallery *gallery = g_ptr_array_index (op->galleries, i);
 +                  gint score = sil6250_probe_score (probe, gallery);
-+                  fp_dbg ("scan quality %.3f, gallery %u score %d", quality, i, score);
 +                  if (score < 0)
 +                    {
 +                      g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
@@ -586,9 +679,19 @@ index 00000000..635ede21
 +                  if (score > best_score)
 +                    {
 +                      best_score = score;
-+                      result->matched = TRUE;
-+                      result->match_index = (gint) i;
++                      best_index = (gint) i;
++                      ambiguous = FALSE;
 +                    }
++                  else if (best_index >= 0 && score == best_score)
++                    {
++                      ambiguous = TRUE;
++                    }
++                }
++              fp_dbg ("identify scan completed");
++              if (best_index >= 0 && !ambiguous)
++                {
++                  result->matched = TRUE;
++                  result->match_index = best_index;
 +                }
 +            }
 +          if (g_cancellable_is_cancelled (cancellable) ||
@@ -679,6 +782,12 @@ index 00000000..635ede21
 +                         "SIL6250 scan timed out");
 +
 +out:
++  /* Count cancelled/aborted auth operations that already consumed failed scans
++   * so cancelling over D-Bus cannot evade the consecutive-failure lockout. */
++  if (op->kind != OP_ENROLL && task_error != NULL && scanned > 0 &&
++      (result == NULL || !result->matched))
++    record_auth_outcome (self, FALSE);
++
 +  /* Release /dev/sil6250, wipe temporary frames, and clear worker state before
 +   * signalling GTask completion so scan_done(), suspend, or a back-to-back scan
 +   * can never observe an open handle or have its state clobbered by teardown. */
@@ -751,6 +860,14 @@ index 00000000..635ede21
 +    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
 +                                 "SIL6250 scan cancelled");
 +
++  if (op->kind != OP_ENROLL && error == NULL && result != NULL)
++    {
++      if (result->matched)
++        record_auth_outcome (self, TRUE);
++      else if (!result->retry_error || result->replay_rejected)
++        record_auth_outcome (self, FALSE);
++    }
++
 +  if (op->kind == OP_ENROLL)
 +    {
 +      if (error == NULL)
@@ -806,10 +923,41 @@ index 00000000..635ede21
 +static void
 +start_scan (FpDevice *device, OperationKind kind)
 +{
++  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
 +  Operation *op = g_new0 (Operation, 1);
 +  GTask *task;
 +  GPtrArray *prints = NULL;
 +  op->kind = kind;
++
++  if (kind != OP_ENROLL)
++    {
++      gint64 now = g_get_monotonic_time ();
++      gboolean locked = FALSE;
++
++      g_mutex_lock (&self->state_lock);
++      if (self->lockout_until_us > now)
++        locked = TRUE;
++      else if (self->lockout_until_us != 0)
++        self->lockout_until_us = 0;
++      g_mutex_unlock (&self->state_lock);
++
++      if (locked)
++        {
++          operation_free (op);
++          if (kind == OP_VERIFY)
++            fpi_device_verify_complete (
++              device,
++              fpi_device_error_new_msg (FP_DEVICE_ERROR_BUSY,
++                                        "SIL6250 temporarily locked after repeated failed attempts"));
++          else
++            fpi_device_identify_complete (
++              device,
++              fpi_device_error_new_msg (FP_DEVICE_ERROR_BUSY,
++                                        "SIL6250 temporarily locked after repeated failed attempts"));
++          return;
++        }
++    }
++
 +  op->path = g_strdup (fpi_device_get_udev_data (device,
 +                                                 FPI_DEVICE_UDEV_SUBTYPE_MISC));
 +  if (op->path == NULL)
@@ -855,6 +1003,8 @@ index 00000000..635ede21
 +                                        fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
 +          return;
 +        }
++      if (kind == OP_IDENTIFY && prints->len > MAX_IDENTIFY_PRINTS)
++        goto invalid_data;
 +      op->galleries = g_ptr_array_new_with_free_func ((GDestroyNotify) sil6250_gallery_free);
 +      for (guint i = 0; i < prints->len; i++)
 +        {
@@ -881,7 +1031,6 @@ index 00000000..635ede21
 +        op->prints = prints;
 +    }
 +
-+  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) device;
 +  GCancellable *device_cancellable = fpi_device_get_cancellable (device);
 +
 +  g_mutex_lock (&self->state_lock);
@@ -1015,6 +1164,9 @@ index 00000000..635ede21
 +{
 +  FpiDeviceSil6250 *self = (FpiDeviceSil6250 *) object;
 +
++  explicit_bzero (self->replay_hashes, sizeof self->replay_hashes);
++  self->replay_hash_count = 0;
++  self->replay_hash_next = 0;
 +  g_clear_object (&self->scan_cancellable);
 +  g_cond_clear (&self->state_cond);
 +  g_mutex_clear (&self->state_lock);
@@ -1149,10 +1301,10 @@ index d218e04d..3e8df9af 100644
      'fpi-ssm',
 diff --git a/tests/test-sil6250.c b/tests/test-sil6250.c
 new file mode 100644
-index 00000000..c02113ec
+index 00000000..7372479a
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,1173 @@
+@@ -0,0 +1,1344 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
@@ -1201,6 +1353,7 @@ index 00000000..c02113ec
 +  gboolean cancel_extract;
 +  guint match_gallery;
 +  guint free_delay_us;
++  gboolean replay_frame;
 +  GCancellable *cancellable;
 +} mock;
 +
@@ -1271,7 +1424,16 @@ index 00000000..c02113ec
 +      g_usleep (1000);
 +      return 0;
 +    }
-+  memset (raw, MIN (index, 3), raw_len);
++  if (mock.replay_frame)
++    memset (raw, 0, raw_len);
++  else
++    {
++      memset (raw, MIN (index, 3), raw_len);
++      /* Give each distinct mock capture a unique frame payload (modeling real
++       * capacitive sensor noise) while keeping raw[0] in [0, 3] for tables. */
++      raw[1] = (guint8) (index & 0xff);
++      raw[2] = (guint8) ((index >> 8) & 0xff);
++    }
 +  return 1;
 +}
 +
@@ -1728,6 +1890,162 @@ index 00000000..c02113ec
 +  g_assert_false (match);
 +  g_assert_cmpint (g_get_monotonic_time () - start, <, G_USEC_PER_SEC);
 +  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++static void
++test_verify_rejects_replayed_frame (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean match = FALSE;
++  (void) data;
++
++  mock.replay_frame = TRUE;
++  g_assert_true (verify (fixture, &match, &error));
++  g_assert_no_error (error);
++  g_assert_true (match);
++  g_assert_cmpint (mock.extractions, ==, 1);
++
++  /* Inject an intervening distinct frame B, then replay frame A (A-B-A sequence). */
++  mock.replay_frame = FALSE;
++  mock.scores[1] = 0;
++  mock.scores[2] = 0;
++  mock.scores[3] = 0;
++  match = TRUE;
++  g_assert_true (verify (fixture, &match, &error));
++  g_assert_no_error (error);
++  g_assert_false (match);
++  g_assert_cmpint (mock.extractions, ==, 4);
++
++  /* Replaying frame A after B must still be rejected without extraction. */
++  mock.replay_frame = TRUE;
++  mock.scores[0] = 5;
++  match = TRUE;
++  g_assert_false (verify (fixture, &match, &error));
++  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++  g_assert_false (match);
++  g_assert_cmpint (mock.extractions, ==, 4);
++  g_assert_cmpint (mock.captures, ==, 1 + 3 + 8);
++}
++
++static void
++test_verify_lockout_after_failures (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) id_match = NULL;
++  g_autoptr(GError) error = NULL;
++  gboolean match = TRUE;
++  (void) data;
++
++  /* 4 failures followed by a match must reset the failure counter. */
++  memset (mock.scores, 0, sizeof mock.scores);
++  for (guint attempt = 0; attempt < 4; attempt++)
++    {
++      match = TRUE;
++      g_assert_true (verify (fixture, &match, &error));
++      g_assert_no_error (error);
++      g_assert_false (match);
++    }
++  for (guint i = 0; i < G_N_ELEMENTS (mock.scores); i++)
++    mock.scores[i] = 5;
++  match = FALSE;
++  g_assert_true (verify (fixture, &match, &error));
++  g_assert_no_error (error);
++  g_assert_true (match);
++
++  /* 5 subsequent failures must trip the lockout for both verify and identify. */
++  memset (mock.scores, 0, sizeof mock.scores);
++  for (guint attempt = 0; attempt < 5; attempt++)
++    {
++      match = TRUE;
++      g_assert_true (verify (fixture, &match, &error));
++      g_assert_no_error (error);
++      g_assert_false (match);
++    }
++  gint opened_before_lockout = mock.opened;
++
++  /* Verify fails closed with BUSY before opening /dev/sil6250. */
++  match = TRUE;
++  g_assert_false (verify (fixture, &match, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_assert_false (match);
++  g_assert_cmpint (mock.opened, ==, opened_before_lockout);
++  g_clear_error (&error);
++
++  /* Shared lockout must also block OP_IDENTIFY without opening /dev/sil6250. */
++  g_ptr_array_add (prints, fixture->print);
++  g_assert_false (fp_device_identify_sync (fixture->device, prints, NULL,
++                                           NULL, NULL, &id_match, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_assert_null (id_match);
++  g_assert_cmpint (mock.opened, ==, opened_before_lockout);
++}
++
++static void
++test_verify_replay_triggers_lockout (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean match = FALSE;
++  (void) data;
++
++  mock.replay_frame = TRUE;
++  g_assert_true (verify (fixture, &match, &error));
++  g_assert_no_error (error);
++  g_assert_true (match);
++
++  /* Five repeated replay-aborted verify attempts must trip the lockout. */
++  for (guint attempt = 0; attempt < 5; attempt++)
++    {
++      match = TRUE;
++      g_assert_false (verify (fixture, &match, &error));
++      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++      g_assert_false (match);
++      g_clear_error (&error);
++    }
++  gint opened_before_lockout = mock.opened;
++
++  match = TRUE;
++  g_assert_false (verify (fixture, &match, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_assert_false (match);
++  g_assert_cmpint (mock.opened, ==, opened_before_lockout);
++}
++
++static void
++test_identify_rejects_ambiguous_tie (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) second = make_print (fixture->device, 2);
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(GError) error = NULL;
++  (void) data;
++
++  mock.use_gallery_scores = TRUE;
++  mock.gallery_scores[1] = 8;
++  mock.gallery_scores[2] = 8;
++  g_ptr_array_add (prints, fixture->print);
++  g_ptr_array_add (prints, second);
++  g_assert_true (fp_device_identify_sync (fixture->device, prints, NULL,
++                                          NULL, NULL, &match, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_null (match);
++  g_assert_cmpint (mock.captures, ==, 3);
++}
++
++static void
++test_identify_rejects_oversized_gallery_list (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(GError) error = NULL;
++  (void) data;
++
++  for (guint i = 0; i < 65; i++)
++    g_ptr_array_add (prints, fixture->print);
++  g_assert_false (fp_device_identify_sync (fixture->device, prints, NULL,
++                                           NULL, NULL, &match, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID);
++  g_assert_null (match);
++  g_assert_cmpint (mock.opened, ==, 0);
 +}
 +
 +static void
@@ -2294,6 +2612,9 @@ index 00000000..c02113ec
 +  ADD_TEST ("verify/match", test_verify_match);
 +  ADD_TEST ("verify/retry", test_verify_retries);
 +  ADD_TEST ("verify/reject", test_verify_rejects);
++  ADD_TEST ("verify/reject-replayed-frame", test_verify_rejects_replayed_frame);
++  ADD_TEST ("verify/lockout-after-failures", test_verify_lockout_after_failures);
++  ADD_TEST ("verify/replay-triggers-lockout", test_verify_replay_triggers_lockout);
 +  ADD_TEST ("verify/lift-timeout", test_lift_timeout);
 +  ADD_TEST ("verify/low-quality", test_low_quality_retry);
 +  ADD_TEST ("verify/repeated-low-quality", test_repeated_low_quality_verify);
@@ -2316,6 +2637,8 @@ index 00000000..c02113ec
 +  ADD_TEST ("identify/empty", test_empty_identify);
 +  ADD_TEST ("identify/gallery-index", test_identify_gallery_index);
 +  ADD_TEST ("identify/highest-score", test_identify_picks_highest_score);
++  ADD_TEST ("identify/reject-ambiguous-tie", test_identify_rejects_ambiguous_tie);
++  ADD_TEST ("identify/reject-oversized-list", test_identify_rejects_oversized_gallery_list);
 +  ADD_TEST ("identify/repeated-low-quality", test_repeated_low_quality_identify);
 +  ADD_TEST ("identify/suspend-resume", test_identify_suspend_resume);
 +  ADD_TEST ("enroll/complete", test_enroll);
