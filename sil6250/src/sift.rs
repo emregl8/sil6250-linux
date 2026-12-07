@@ -946,8 +946,28 @@ unsafe fn compute_nn_avx2(
 
     let pn = probe.len();
     let rn = reference.len();
-    let mut p_norm2 = Zeroizing::new(vec![0.0f32; pn]);
-    let mut r_norm2 = Zeroizing::new(vec![0.0f32; rn]);
+    if rn > i32::MAX as usize {
+        compute_nn_scalar(probe, reference, ref_nn, ref_best, ref_second, probe_nn);
+        return;
+    }
+
+    let mut p_norm_stack = Zeroizing::new([0.0f32; MAX_KPTS]);
+    let mut r_norm_stack = Zeroizing::new([0.0f32; MAX_KPTS]);
+    let mut p_norm_heap = Zeroizing::new(Vec::new());
+    let mut r_norm_heap = Zeroizing::new(Vec::new());
+    let p_norm2: &mut [f32] = if pn <= MAX_KPTS {
+        &mut p_norm_stack[..pn]
+    } else {
+        p_norm_heap.resize(pn, 0.0);
+        &mut p_norm_heap[..]
+    };
+    let r_norm2: &mut [f32] = if rn <= MAX_KPTS {
+        &mut r_norm_stack[..rn]
+    } else {
+        r_norm_heap.resize(rn, 0.0);
+        &mut r_norm_heap[..]
+    };
+
     for (dst, kp) in p_norm2.iter_mut().zip(probe.iter()) {
         let n2 = norm2_avx2(&kp.desc);
         if !n2.is_finite() || n2 > 1e6 {
@@ -965,142 +985,210 @@ unsafe fn compute_nn_avx2(
         *dst = n2;
     }
 
-    let mut i = 0usize;
-    while i + 4 <= pn {
-        let p0 = probe[i].desc.as_ptr();
-        let p1 = probe[i + 1].desc.as_ptr();
-        let p2 = probe[i + 2].desc.as_ptr();
-        let p3 = probe[i + 3].desc.as_ptr();
-        let pn4 = [p_norm2[i], p_norm2[i + 1], p_norm2[i + 2], p_norm2[i + 3]];
-        let mut best = [f32::MAX; 4];
-        let mut second = [f32::MAX; 4];
-        let mut bj = [0usize; 4];
+    let zero_v = _mm_setzero_ps();
+    let two_v = _mm_set1_ps(2.0);
+    let mut p_best_stack = Zeroizing::new([f32::MAX; MAX_KPTS]);
+    let mut p_sec_stack = Zeroizing::new([f32::MAX; MAX_KPTS]);
+    let mut p_bj_stack = Zeroizing::new([0i32; MAX_KPTS]);
+    let mut p_best_heap = Zeroizing::new(Vec::new());
+    let mut p_sec_heap = Zeroizing::new(Vec::new());
+    let mut p_bj_heap = Zeroizing::new(Vec::new());
+    let (p_best, p_sec, p_bj): (&mut [f32], &mut [f32], &mut [i32]) = if pn <= MAX_KPTS {
+        (&mut p_best_stack[..pn], &mut p_sec_stack[..pn], &mut p_bj_stack[..pn])
+    } else {
+        p_best_heap.resize(pn, f32::MAX);
+        p_sec_heap.resize(pn, f32::MAX);
+        p_bj_heap.resize(pn, 0);
+        (&mut p_best_heap[..], &mut p_sec_heap[..], &mut p_bj_heap[..])
+    };
 
-        let mut j = 0usize;
-        while j + 3 <= rn {
-            let dots_cols = dot_4x3_avx2(
-                p0,
-                p1,
-                p2,
-                p3,
-                reference[j].desc.as_ptr(),
-                reference[j + 1].desc.as_ptr(),
-                reference[j + 2].desc.as_ptr(),
-            );
-            for (c, dots) in dots_cols.iter().enumerate() {
-                let jj = j + c;
-                let rn_c = r_norm2[jj];
-                let mut rb = ref_best[jj];
-                let mut rs = ref_second[jj];
-                let mut rnn = ref_nn[jj];
-                for t in 0..4 {
-                    let d = (pn4[t] + rn_c - 2.0 * dots[t]).max(0.0);
-                    if d < rb {
-                        rs = rb;
-                        rb = d;
-                        rnn = i + t;
-                    } else if d < rs {
-                        rs = d;
-                    }
-                    if d < best[t] {
-                        second[t] = best[t];
-                        best[t] = d;
-                        bj[t] = jj;
-                    } else if d < second[t] {
-                        second[t] = d;
-                    }
-                }
-                ref_best[jj] = rb;
-                ref_second[jj] = rs;
-                ref_nn[jj] = rnn;
-            }
-            j += 3;
-        }
-        while j < rn {
-            let r = reference[j].desc.as_ptr();
-            let mut a0 = _mm256_setzero_ps();
-            let mut a1 = _mm256_setzero_ps();
-            let mut a2 = _mm256_setzero_ps();
-            let mut a3 = _mm256_setzero_ps();
-            let mut k = 0usize;
-            while k < DESC_DIM {
-                let rv = _mm256_loadu_ps(r.add(k));
-                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(k)), rv, a0);
-                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(k)), rv, a1);
-                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(k)), rv, a2);
-                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(k)), rv, a3);
-                k += 8;
-            }
-            let dots = hsum4_avx2(a0, a1, a2, a3);
-            let rn_j = r_norm2[j];
-            let mut rb = ref_best[j];
-            let mut rs = ref_second[j];
-            let mut rnn = ref_nn[j];
-            for t in 0..4 {
-                let d = (pn4[t] + rn_j - 2.0 * dots[t]).max(0.0);
-                if d < rb {
-                    rs = rb;
-                    rb = d;
-                    rnn = i + t;
-                } else if d < rs {
-                    rs = d;
-                }
-                if d < best[t] {
-                    second[t] = best[t];
-                    best[t] = d;
-                    bj[t] = j;
-                } else if d < second[t] {
-                    second[t] = d;
-                }
-            }
-            ref_best[j] = rb;
-            ref_second[j] = rs;
-            ref_nn[j] = rnn;
-            j += 1;
-        }
-        for t in 0..4 {
-            probe_nn.push(ProbeNn { bj: bj[t], best: best[t], second: second[t] });
-        }
-        i += 4;
-    }
-    while i < pn {
-        let p0 = probe[i].desc.as_ptr();
-        let pn_i = p_norm2[i];
-        let mut best = f32::MAX;
-        let mut second = f32::MAX;
-        let mut bj = 0usize;
-        for j in 0..rn {
-            let r = reference[j].desc.as_ptr();
-            let mut a0 = _mm256_setzero_ps();
-            let mut a1 = _mm256_setzero_ps();
-            let mut k = 0usize;
-            while k < DESC_DIM {
-                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(k)), _mm256_loadu_ps(r.add(k)), a0);
-                a1 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(p0.add(k + 8)),
-                    _mm256_loadu_ps(r.add(k + 8)),
-                    a1,
+    // L1D-resident reference tile (36 keypoints ~= 19 KiB) cuts L2->L1 traffic ~6-8x.
+    const REF_TILE: usize = 36;
+    let mut j0 = 0usize;
+    while j0 < rn {
+        let j_end = (j0 + REF_TILE).min(rn);
+        let mut i = 0usize;
+        while i + 4 <= pn {
+            let p0 = probe[i].desc.as_ptr();
+            let p1 = probe[i + 1].desc.as_ptr();
+            let p2 = probe[i + 2].desc.as_ptr();
+            let p3 = probe[i + 3].desc.as_ptr();
+            let pn4_v = _mm_loadu_ps(p_norm2.as_ptr().add(i));
+            let mut best_v = _mm_loadu_ps(p_best.as_ptr().add(i));
+            let mut second_v = _mm_loadu_ps(p_sec.as_ptr().add(i));
+            let mut bj_v = _mm_loadu_si128(p_bj.as_ptr().add(i) as *const __m128i);
+
+            let mut j = j0;
+            while j + 3 <= j_end {
+                let dots_cols = dot_4x3_avx2(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    reference[j].desc.as_ptr(),
+                    reference[j + 1].desc.as_ptr(),
+                    reference[j + 2].desc.as_ptr(),
                 );
-                k += 16;
+                for (c, dots) in dots_cols.iter().enumerate() {
+                    let jj = j + c;
+                    let dots4 = _mm_loadu_ps(dots.as_ptr());
+                    let rn_v = _mm_set1_ps(r_norm2[jj]);
+                    let d4 =
+                        _mm_max_ps(zero_v, _mm_fnmadd_ps(two_v, dots4, _mm_add_ps(pn4_v, rn_v)));
+
+                    let lt_best = _mm_cmplt_ps(d4, best_v);
+                    let min_sec = _mm_min_ps(second_v, d4);
+                    second_v = _mm_blendv_ps(min_sec, best_v, lt_best);
+                    best_v = _mm_blendv_ps(best_v, d4, lt_best);
+                    bj_v = _mm_blendv_epi8(
+                        bj_v,
+                        _mm_set1_epi32(jj as i32),
+                        _mm_castps_si128(lt_best),
+                    );
+
+                    let rs = ref_second[jj];
+                    let ref_mask = _mm_movemask_ps(_mm_cmplt_ps(d4, _mm_set1_ps(rs)));
+                    if ref_mask != 0 {
+                        let mut dists = [0.0f32; 4];
+                        _mm_storeu_ps(dists.as_mut_ptr(), d4);
+                        let mut rb = ref_best[jj];
+                        let mut rs_cur = rs;
+                        let mut rnn = ref_nn[jj];
+                        let mut m = ref_mask as u32;
+                        while m != 0 {
+                            let t = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let d = dists[t];
+                            if d < rb {
+                                rs_cur = rb;
+                                rb = d;
+                                rnn = i + t;
+                            } else if d < rs_cur {
+                                rs_cur = d;
+                            }
+                        }
+                        ref_best[jj] = rb;
+                        ref_second[jj] = rs_cur;
+                        ref_nn[jj] = rnn;
+                    }
+                }
+                j += 3;
             }
-            let d = (pn_i + r_norm2[j] - 2.0 * hsum256_avx2(_mm256_add_ps(a0, a1))).max(0.0);
-            if d < ref_best[j] {
-                ref_second[j] = ref_best[j];
-                ref_best[j] = d;
-                ref_nn[j] = i;
-            } else if d < ref_second[j] {
-                ref_second[j] = d;
+            while j < j_end {
+                let r = reference[j].desc.as_ptr();
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut a2 = _mm256_setzero_ps();
+                let mut a3 = _mm256_setzero_ps();
+                let mut k = 0usize;
+                while k < DESC_DIM {
+                    let rv = _mm256_loadu_ps(r.add(k));
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(k)), rv, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(k)), rv, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(k)), rv, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(k)), rv, a3);
+                    k += 8;
+                }
+                let dots = hsum4_avx2(a0, a1, a2, a3);
+                let dots4 = _mm_loadu_ps(dots.as_ptr());
+                let rn_v = _mm_set1_ps(r_norm2[j]);
+                let d4 = _mm_max_ps(zero_v, _mm_fnmadd_ps(two_v, dots4, _mm_add_ps(pn4_v, rn_v)));
+
+                let lt_best = _mm_cmplt_ps(d4, best_v);
+                let min_sec = _mm_min_ps(second_v, d4);
+                second_v = _mm_blendv_ps(min_sec, best_v, lt_best);
+                best_v = _mm_blendv_ps(best_v, d4, lt_best);
+                bj_v = _mm_blendv_epi8(
+                    bj_v,
+                    _mm_set1_epi32(j as i32),
+                    _mm_castps_si128(lt_best),
+                );
+
+                let rs = ref_second[j];
+                let ref_mask = _mm_movemask_ps(_mm_cmplt_ps(d4, _mm_set1_ps(rs)));
+                if ref_mask != 0 {
+                    let mut dists = [0.0f32; 4];
+                    _mm_storeu_ps(dists.as_mut_ptr(), d4);
+                    let mut rb = ref_best[j];
+                    let mut rs_cur = rs;
+                    let mut rnn = ref_nn[j];
+                    let mut m = ref_mask as u32;
+                    while m != 0 {
+                        let t = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let d = dists[t];
+                        if d < rb {
+                            rs_cur = rb;
+                            rb = d;
+                            rnn = i + t;
+                        } else if d < rs_cur {
+                            rs_cur = d;
+                        }
+                    }
+                    ref_best[j] = rb;
+                    ref_second[j] = rs_cur;
+                    ref_nn[j] = rnn;
+                }
+                j += 1;
             }
-            if d < best {
-                second = best;
-                best = d;
-                bj = j;
-            } else if d < second {
-                second = d;
-            }
+            _mm_storeu_ps(p_best.as_mut_ptr().add(i), best_v);
+            _mm_storeu_ps(p_sec.as_mut_ptr().add(i), second_v);
+            _mm_storeu_si128(p_bj.as_mut_ptr().add(i) as *mut __m128i, bj_v);
+            i += 4;
         }
-        probe_nn.push(ProbeNn { bj, best, second });
-        i += 1;
+        while i < pn {
+            let p0 = probe[i].desc.as_ptr();
+            let pn_i = p_norm2[i];
+            let mut best = p_best[i];
+            let mut second = p_sec[i];
+            let mut bj = p_bj[i] as usize;
+            for j in j0..j_end {
+                let r = reference[j].desc.as_ptr();
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut k = 0usize;
+                while k < DESC_DIM {
+                    a0 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(p0.add(k)),
+                        _mm256_loadu_ps(r.add(k)),
+                        a0,
+                    );
+                    a1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(p0.add(k + 8)),
+                        _mm256_loadu_ps(r.add(k + 8)),
+                        a1,
+                    );
+                    k += 16;
+                }
+                let d = (pn_i + r_norm2[j] - 2.0 * hsum256_avx2(_mm256_add_ps(a0, a1))).max(0.0);
+                if d < ref_second[j] {
+                    if d < ref_best[j] {
+                        ref_second[j] = ref_best[j];
+                        ref_best[j] = d;
+                        ref_nn[j] = i;
+                    } else {
+                        ref_second[j] = d;
+                    }
+                }
+                if d < second {
+                    if d < best {
+                        second = best;
+                        best = d;
+                        bj = j;
+                    } else {
+                        second = d;
+                    }
+                }
+            }
+            p_best[i] = best;
+            p_sec[i] = second;
+            p_bj[i] = bj as i32;
+            i += 1;
+        }
+        j0 = j_end;
+    }
+    for i in 0..pn {
+        probe_nn.push(ProbeNn { bj: p_bj[i] as usize, best: p_best[i], second: p_sec[i] });
     }
 }
 
@@ -1317,9 +1405,20 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     let pn = probe.kp.len();
     let rn = reference.kp.len();
 
-    let mut ref_nn = Zeroizing::new(vec![0usize; rn]);
-    let mut ref_best = Zeroizing::new(vec![f32::MAX; rn]);
-    let mut ref_second = Zeroizing::new(vec![f32::MAX; rn]);
+    let mut ref_nn_stack = Zeroizing::new([0usize; MAX_KPTS]);
+    let mut ref_best_stack = Zeroizing::new([f32::MAX; MAX_KPTS]);
+    let mut ref_second_stack = Zeroizing::new([f32::MAX; MAX_KPTS]);
+    let mut ref_nn_heap = Zeroizing::new(Vec::new());
+    let mut ref_best_heap = Zeroizing::new(Vec::new());
+    let mut ref_second_heap = Zeroizing::new(Vec::new());
+    let (ref_nn, ref_best, ref_second): (&mut [usize], &mut [f32], &mut [f32]) = if rn <= MAX_KPTS {
+        (&mut ref_nn_stack[..rn], &mut ref_best_stack[..rn], &mut ref_second_stack[..rn])
+    } else {
+        ref_nn_heap.resize(rn, 0usize);
+        ref_best_heap.resize(rn, f32::MAX);
+        ref_second_heap.resize(rn, f32::MAX);
+        (&mut ref_nn_heap[..], &mut ref_best_heap[..], &mut ref_second_heap[..])
+    };
     let mut probe_nn = Zeroizing::new(Vec::with_capacity(pn));
     #[cfg(target_arch = "x86_64")]
     {
@@ -1328,9 +1427,9 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
                 compute_nn_avx2(
                     &probe.kp,
                     &reference.kp,
-                    &mut ref_nn,
-                    &mut ref_best,
-                    &mut ref_second,
+                    ref_nn,
+                    ref_best,
+                    ref_second,
                     &mut probe_nn,
                 );
             }
@@ -1338,9 +1437,9 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
             compute_nn_scalar(
                 &probe.kp,
                 &reference.kp,
-                &mut ref_nn,
-                &mut ref_best,
-                &mut ref_second,
+                ref_nn,
+                ref_best,
+                ref_second,
                 &mut probe_nn,
             );
         }
@@ -1350,9 +1449,9 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
         compute_nn_scalar(
             &probe.kp,
             &reference.kp,
-            &mut ref_nn,
-            &mut ref_best,
-            &mut ref_second,
+            ref_nn,
+            ref_best,
+            ref_second,
             &mut probe_nn,
         );
     }
@@ -1784,6 +1883,69 @@ mod matching_tests {
                 assert!((p_nn_s[i].best - p_nn_a[i].best).abs() < 1e-5);
                 assert!((p_nn_s[i].second - p_nn_a[i].second).abs() < 1e-5);
             }
+        }
+
+        // Also exercise multi-tile L1D blocking (rn > REF_TILE = 36) with both i and j tails.
+        let make_many = |count: usize, seed0: u32| -> Vec<Keypoint> {
+            let mut state = seed0;
+            (0..count)
+                .map(|idx| {
+                    let mut desc = [0.0f32; DESC_DIM];
+                    let mut n2 = 0.0f32;
+                    for d in &mut desc {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        let v = (state & 0xff) as f32;
+                        *d = v;
+                        n2 += v * v;
+                    }
+                    let inv = n2.sqrt().recip();
+                    for d in &mut desc {
+                        *d *= inv;
+                    }
+                    Keypoint {
+                        x: (idx % 50) as f32 + 5.0,
+                        y: (idx / 50) as f32 * 10.0 + 5.0,
+                        scale: 1.5,
+                        ori: 0.0,
+                        resp: 1.0,
+                        desc,
+                    }
+                })
+                .collect()
+        };
+        let many_p = make_many(41, 0x1357_9bdf);
+        let mut many_r = make_many(77, 0x2468_ace1);
+        for k in 0..8 {
+            many_r[k * 9 + 2].desc = many_p[k * 5 + 1].desc;
+        }
+        let (mut r_nn_s, mut r_b_s, mut r_s_s, mut p_nn_s) = (
+            vec![0usize; many_r.len()],
+            vec![f32::MAX; many_r.len()],
+            vec![f32::MAX; many_r.len()],
+            Vec::new(),
+        );
+        compute_nn_scalar(&many_p, &many_r, &mut r_nn_s, &mut r_b_s, &mut r_s_s, &mut p_nn_s);
+        let (mut r_nn_a, mut r_b_a, mut r_s_a, mut p_nn_a) = (
+            vec![0usize; many_r.len()],
+            vec![f32::MAX; many_r.len()],
+            vec![f32::MAX; many_r.len()],
+            Vec::new(),
+        );
+        unsafe {
+            compute_nn_avx2(&many_p, &many_r, &mut r_nn_a, &mut r_b_a, &mut r_s_a, &mut p_nn_a);
+        }
+        assert_eq!(r_nn_s, r_nn_a);
+        assert_eq!(p_nn_s.len(), p_nn_a.len());
+        for j in 0..many_r.len() {
+            assert!((r_b_s[j] - r_b_a[j]).abs() < 1e-5);
+            assert!((r_s_s[j] - r_s_a[j]).abs() < 1e-5);
+        }
+        for i in 0..p_nn_s.len() {
+            assert_eq!(p_nn_s[i].bj, p_nn_a[i].bj);
+            assert!((p_nn_s[i].best - p_nn_a[i].best).abs() < 1e-5);
+            assert!((p_nn_s[i].second - p_nn_a[i].second).abs() < 1e-5);
         }
 
         // Extreme non-unit descriptors must cleanly fall back without overflow.
