@@ -58,11 +58,13 @@ mailbox. Keep direct device access restricted to the privileged service.
 Physical spoof resistance and population false-acceptance rates have not been
 established by the single-device functional tests.
 See `sil6250-ffi/ABI`
-for ownership, error conventions and timeout limits. Verification allows up
-to three separate presses at the existing matching threshold. Descriptor
-pairs are evaluated once for both nearest-neighbor directions. The driver
-stops matching further reference samples after the unchanged acceptance
-threshold is met; malformed galleries are rejected before that check.
+for ownership, error conventions and timeout limits. Verification allows up to three separate presses at the existing matching
+threshold. Descriptor pairs are evaluated once for both nearest-neighbor
+directions. Verification evaluates every reference in a gallery without early
+exit to avoid leaking which enrolled stage matched; malformed galleries are
+rejected before matching, exact replays of up to 32 recent valid frames are
+rejected across scans, and five consecutive failed verification/identification
+attempts trigger a 30-second cooldown.
 
 ## Prepare a system installation
 
@@ -150,13 +152,28 @@ against a new one using synthetic images only. It checks full scores and
 acceptance decisions before reporting median timings. These timings measure
 matching computation, not sensor latency or a biometric false-accept rate.
 
-## Validation limits
+## Validation limits and security boundaries
 
-Random provisioning removes the default public-key fallback, but the key blob
-is only obfuscated on the mailbox. An attacker who can observe or control that
-link can recover the key. This sensor protocol has no verified hardware trust
-anchor; provisioning does not establish resistance to an active physical
-attacker. PSK frames and plaintext keys are excluded from diagnostic reports.
+Random provisioning removes the default public-key fallback, and `AT_SECURE`
+processes ignore `SIL6250_PSK_MODE` downgrades, but the `cmd 0x27` key blob is
+only obfuscated on the EC mailbox. An attacker with physical bus/EC observation
+or control can recover the key. This sensor protocol lacks a hardware root of
+trust (such as SDCP); software hardening cannot defeat a physical bus MITM,
+live-root compromise, or conductive physical spoof cast against a 64×80 partial
+capacitive sensor.
+
+Operational guidance for high-assurance deployments:
+- Do not allow `pam_fprintd.so` to bypass second-factor authentication (for
+  example, avoid `[success=done]` ahead of TOTP/FIDO2 modules) and prefer
+  lock-screen-only unlock over passwordless `sudo`/Polkit/FDE.
+- Pair the driver's 5-failure cooldown with OS-level `pam_faillock` lockout,
+  LUKS2-encrypted root/swap (disable unencrypted hibernation), and Secure Boot
+  with MOK-signed DKMS kernel modules.
+- Ephemeral PSKs, TLS buffers, and decrypted frame staging buffers are isolated
+  in `MADV_DONTDUMP` + best-effort `mlock` pages and volatile-wiped on drop;
+  the kernel driver also wipes TX MMIO (`+0x000..+0x200`) on last close,
+  suspend, and remove, and denies `O_RDONLY` `mmap`. PSK frames, plaintext keys,
+  and numeric match scores are excluded from diagnostic logs.
 
 This remains an experimental integration. Earlier isolated verification,
 GNOME unlocking and reboot tests used the engine before upstream's recent
