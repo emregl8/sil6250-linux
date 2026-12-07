@@ -19,12 +19,14 @@ index 70d4062..f546c66 100644
  
              if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV)
                {
-@@ -530,6 +531,27 @@ fp_context_enumerate (FpContext *context)
+@@ -530,6 +531,31 @@ fp_context_enumerate (FpContext *context)
                  if (matched_hidraw == NULL)
                    continue;
                }
 +            if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_MISC)
 +              {
++                if (entry->misc_name == NULL || entry->misc_acpi_id == NULL)
++                  continue;
 +                g_autofree gchar *acpi_prefix = g_strdup_printf ("%s:", entry->misc_acpi_id);
 +                gsize acpi_prefix_len = strlen (acpi_prefix);
 +
@@ -34,8 +36,10 @@ index 70d4062..f546c66 100644
 +                    g_autoptr(GUdevDevice) parent = g_udev_device_get_parent (candidate);
 +                    const gchar *parent_name = parent ? g_udev_device_get_name (parent) : NULL;
 +                    const gchar *parent_subsys = parent ? g_udev_device_get_subsystem (parent) : NULL;
++                    const gchar *devnode = g_udev_device_get_device_file (candidate);
 +
-+                    if (g_strcmp0 (g_udev_device_get_name (candidate), entry->misc_name) == 0 &&
++                    if (devnode != NULL &&
++                        g_strcmp0 (g_udev_device_get_name (candidate), entry->misc_name) == 0 &&
 +                        g_strcmp0 (parent_subsys, "platform") == 0 &&
 +                        parent_name && g_str_has_prefix (parent_name, acpi_prefix) &&
 +                        parent_name[acpi_prefix_len] != '\0')
@@ -47,7 +51,7 @@ index 70d4062..f546c66 100644
              priv->pending_devices++;
              g_async_initable_new_async (driver,
                                          G_PRIORITY_LOW,
-@@ -539,6 +561,7 @@ fp_context_enumerate (FpContext *context)
+@@ -539,6 +565,7 @@ fp_context_enumerate (FpContext *context)
                                          "fpi-driver-data", entry->driver_data,
                                          "fpi-udev-data-spidev", (matched_spidev ? g_udev_device_get_device_file (matched_spidev->data) : NULL),
                                          "fpi-udev-data-hidraw", (matched_hidraw ? g_udev_device_get_device_file (matched_hidraw->data) : NULL),
@@ -55,7 +59,7 @@ index 70d4062..f546c66 100644
                                          NULL);
              /* remove entries from list to avoid conflicts */
              if (matched_spidev)
-@@ -551,12 +574,18 @@ fp_context_enumerate (FpContext *context)
+@@ -551,12 +578,18 @@ fp_context_enumerate (FpContext *context)
                  g_object_unref (matched_hidraw->data);
                  hidraw_devices = g_list_delete_link (hidraw_devices, matched_hidraw);
                }
@@ -273,12 +277,14 @@ index 1b02c0b..b64bed7 100644
  {
    g_autoptr(GArray) drivers = fpi_get_driver_types ();
    gint i;
-@@ -69,6 +69,24 @@ insert_drivers (GList **usb_list, GList **spi_list)
+@@ -69,6 +69,26 @@ insert_drivers (GList **usb_list, GList **spi_list)
              {
                char *key;
  
 +              if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_MISC)
 +                {
++                  if (entry->misc_acpi_id == NULL || entry->misc_name == NULL)
++                    continue;
 +                  key = g_strdup_printf ("MISC:%s:%s", entry->misc_acpi_id,
 +                                         entry->misc_name);
 +                  if (g_hash_table_lookup (printed, key) != NULL)
@@ -298,7 +304,7 @@ index 1b02c0b..b64bed7 100644
                /* Need SPI device */
                if ((entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV) == 0)
                  continue;
-@@ -104,6 +122,7 @@ main (int argc, char **argv)
+@@ -104,6 +124,7 @@ main (int argc, char **argv)
  {
    GList *usb_list = NULL;
    GList *spi_list = NULL;
@@ -306,7 +312,7 @@ index 1b02c0b..b64bed7 100644
    GList *l;
  
    setlocale (LC_ALL, "");
-@@ -120,7 +139,7 @@ main (int argc, char **argv)
+@@ -120,7 +141,7 @@ main (int argc, char **argv)
    g_print ("This is a list of supported devices in libfprint's development version. Those drivers might not all be available in the stable, released version. If in doubt, contact your distribution or systems integrator for details.\n");
    g_print ("\n");
  
@@ -315,7 +321,7 @@ index 1b02c0b..b64bed7 100644
  
    g_print ("## USB devices\n");
    g_print ("\n");
-@@ -148,6 +167,15 @@ main (int argc, char **argv)
+@@ -148,6 +169,15 @@ main (int argc, char **argv)
  
    g_list_free_full (g_steal_pointer (&spi_list), g_free);
  
