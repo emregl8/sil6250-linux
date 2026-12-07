@@ -460,18 +460,32 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 		goto out;
 	}
 
-	/* Valid mapping must clear VM_MAYEXEC and set VM_DONTCOPY. */
+	/* Valid mapping must clear VM_MAYEXEC and set VM_DONTCOPY|VM_DONTEXPAND|VM_DONTDUMP. */
 	vma->vm_end = PAGE_SIZE;
 	pm_vma_set_flags(vma, VM_SHARED | VM_READ | VM_WRITE | VM_MAYEXEC);
 	{
 		vm_flags_t out_flags = 0;
+		const vm_flags_t req = VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP;
 
 		if (sil6250_validate_mmap_vma(s, vma, &out_flags) != 0 ||
 		    (out_flags & VM_MAYEXEC) ||
-		    !(out_flags & VM_DONTCOPY)) {
+		    (out_flags & req) != req) {
 			ret = -EPROTO;
 			goto out;
 		}
+	}
+
+	/* open_count saturation must return -EMFILE instead of wrapping. */
+	{
+		struct file tmp = { .private_data = &s->misc };
+
+		s->open_count = UINT_MAX;
+		if (sil6250_open(NULL, &tmp) != -EMFILE) {
+			s->open_count = 0;
+			ret = -EPROTO;
+			goto out;
+		}
+		s->open_count = 0;
 	}
 
 	/* Window alignment and upper-bound checks. */

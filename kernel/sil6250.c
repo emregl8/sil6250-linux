@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/limits.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -41,7 +42,7 @@
 #define SIL6250_WAIT_MAX_MS	30000
 #define SIL6250_WINDOW_MAX	(64 * 1024)
 #define SIL6250_MMAP_CLEAR_FLAGS VM_MAYEXEC
-#define SIL6250_MMAP_SET_FLAGS	VM_DONTCOPY
+#define SIL6250_MMAP_SET_FLAGS	(VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP)
 
 struct sil6250 {
 	struct device *dev;
@@ -93,6 +94,8 @@ static int sil6250_crs_cb(struct acpi_resource *ares, void *context)
 		return 0;
 
 	g = &ares->data.gpio;
+	if (st->gpio_seen == INT_MAX)
+		return 0;
 	st->gpio_seen++;
 
 	if (g->connection_type == ACPI_RESOURCE_GPIO_TYPE_INT) {
@@ -312,10 +315,16 @@ static int sil6250_open(struct inode *inode, struct file *file)
 		mutex_unlock(&s->lifecycle_lock);
 		return -ENODEV;
 	}
+	if (s->open_count == UINT_MAX) {
+		mutex_unlock(&s->lifecycle_lock);
+		return -EMFILE;
+	}
 	s->open_count++;
 	atomic_inc(&s->users);
 	file->private_data = s;
 	mutex_unlock(&s->lifecycle_lock);
+	if (inode)
+		return nonseekable_open(inode, file);
 	return 0;
 }
 
