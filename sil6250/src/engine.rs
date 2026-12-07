@@ -252,6 +252,7 @@ struct EngineShared {
     handshake_deadline: Option<Instant>,
     image_deadline: Option<Instant>,
     // handshake-phase TLS transcript (diagnostics)
+    record_host_tx: bool,
     hs_trace: Vec<(TlsDir, Vec<u8>)>,
     hs_trace_len: usize,
 }
@@ -269,7 +270,10 @@ impl Drop for EngineShared {
 
 impl EngineShared {
     fn hs_trace_push(&mut self, dir: TlsDir, data: &[u8]) {
-        if self.phase != Phase::Handshake || self.hs_trace_len + data.len() > HS_TRACE_MAX {
+        if self.phase != Phase::Handshake
+            || (dir == TlsDir::HostToSensor && !self.record_host_tx)
+            || self.hs_trace_len + data.len() > HS_TRACE_MAX
+        {
             return;
         }
         self.hs_trace_len += data.len();
@@ -393,6 +397,30 @@ fn write_chunk(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StreamChunk {
+    Empty,
+    Continue,
+    Data(usize),
+}
+
+fn parse_stream_chunk(rx: &[u8], want: usize) -> io::Result<StreamChunk> {
+    if rx.len() < SC_RX_OFF || rx[0] == 0xff || rx[0] != 0x5a {
+        return Ok(StreamChunk::Empty);
+    }
+    let navail = (rx[3] as usize) | ((rx[4] as usize) << 8);
+    if navail == 0 {
+        return Ok(StreamChunk::Empty);
+    }
+    if navail == 1 && rx[SC_RX_OFF] == 0x5a {
+        return Ok(StreamChunk::Continue);
+    }
+    if navail > want || SC_RX_OFF + navail > rx.len() {
+        return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+    }
+    Ok(StreamChunk::Data(navail))
+}
+
 // Drain one TLS stream chunk from cmd 0x22 reads into `out`. Returns byte count.
 fn read_chunk(
     dev: &mut PetaicDev,
@@ -423,27 +451,24 @@ fn read_chunk(
             timeout_ms,
             PETAIC_XFER_READ_ONLY,
         );
-        match r {
+        let got = match r {
             Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) => return Ok(0),
             Err(e) => return Err(e),
-            Ok(n) if n < SC_RX_OFF || rx[0] == 0xff || rx[0] != 0x5a => return Ok(0),
-            Ok(_) => {}
-        }
-        let navail = rx[3] as usize;
-        if navail == 0 {
-            return Ok(0);
-        }
-        // Skip lone 0x5A continuation marker.
-        if navail == 1 && rx[SC_RX_OFF] == 0x5a {
-            continuations += 1;
-            if continuations >= MAX_CONTINUATIONS {
-                return Ok(0);
+            Ok(n) => n,
+        };
+        match parse_stream_chunk(&rx[..got], want)? {
+            StreamChunk::Empty => return Ok(0),
+            StreamChunk::Continue => {
+                continuations += 1;
+                if continuations >= MAX_CONTINUATIONS {
+                    return Ok(0);
+                }
             }
-            continue;
+            StreamChunk::Data(navail) => {
+                out[..navail].copy_from_slice(&rx[SC_RX_OFF..SC_RX_OFF + navail]);
+                return Ok(navail);
+            }
         }
-        let n = navail.min(want).min(rx_cap.saturating_sub(SC_RX_OFF));
-        out[..n].copy_from_slice(&rx[SC_RX_OFF..SC_RX_OFF + n]);
-        return Ok(n);
     }
 }
 
@@ -840,6 +865,7 @@ impl Engine {
                 hs_leftover_off: 0,
                 handshake_deadline: None,
                 image_deadline: None,
+                record_host_tx: true,
                 hs_trace: Vec::new(),
                 hs_trace_len: 0,
             }),
@@ -895,6 +921,7 @@ impl Engine {
     /// dropped immediately after validation.
     pub fn set_record_attempts(&mut self, v: bool) {
         self.record_attempts = v;
+        self.shared.record_host_tx = v;
         if !v {
             self.attempts.clear();
         }
@@ -1241,6 +1268,36 @@ mod timeout_tests {
         assert_eq!(
             bounded_timeout(Some(deadline), 350).unwrap_err().kind(),
             io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn stream_chunk_validates_le16_length_and_bounds() {
+        assert_eq!(parse_stream_chunk(&[0x5a; 6], 512).unwrap(), StreamChunk::Empty);
+        assert_eq!(parse_stream_chunk(&[0xff; 16], 512).unwrap(), StreamChunk::Empty);
+        assert_eq!(
+            parse_stream_chunk(&[0x5a, 0x22, 0x04, 0, 0, 0, 0, 0], 512).unwrap(),
+            StreamChunk::Empty
+        );
+        assert_eq!(
+            parse_stream_chunk(&[0x5a, 0x22, 0x04, 1, 0, 0, 0, 0x5a], 512).unwrap(),
+            StreamChunk::Continue
+        );
+        // Valid le16 length > 255 bytes (300 = 0x012c).
+        let mut big = vec![0u8; SC_RX_OFF + 300];
+        big[0] = 0x5a;
+        big[3] = 0x2c;
+        big[4] = 0x01;
+        assert_eq!(parse_stream_chunk(&big, 512).unwrap(), StreamChunk::Data(300));
+        // Exceeds caller buffer want -> EPROTO instead of silent truncation.
+        assert_eq!(
+            parse_stream_chunk(&big, 256).unwrap_err().raw_os_error(),
+            Some(nix::libc::EPROTO)
+        );
+        // Declared length exceeds actual RX read -> EPROTO instead of panic/truncation.
+        assert_eq!(
+            parse_stream_chunk(&big[..SC_RX_OFF + 299], 512).unwrap_err().raw_os_error(),
+            Some(nix::libc::EPROTO)
         );
     }
 }

@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..50e12629
+index 00000000..635ede21
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,1038 @@
+@@ -0,0 +1,1056 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -525,6 +525,7 @@ index 00000000..50e12629
 +        }
 +      if (quality < QUALITY_MIN)
 +        {
++          explicit_bzero (raw, sizeof raw);
 +          if (op->kind == OP_ENROLL)
 +            queue_progress_retry (task, accepted, FP_DEVICE_RETRY_CENTER_FINGER);
 +          else if (++poor_scans >= MAX_POOR_SCANS)
@@ -546,6 +547,7 @@ index 00000000..50e12629
 +          queue_finger_status (task, action, FP_FINGER_STATUS_PRESENT,
 +                               FP_FINGER_STATUS_NEEDED);
 +          g_autoptr(Sil6250Probe) probe = sil6250_probe_new (raw, sizeof raw);
++          explicit_bzero (raw, sizeof raw);
 +          if (probe == NULL)
 +            {
 +              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -640,6 +642,7 @@ index 00000000..50e12629
 +        }
 +      if (duplicate)
 +        {
++          explicit_bzero (raw, sizeof raw);
 +          if (++redundant >= MAX_REDUNDANT)
 +            break;
 +          queue_progress_retry (task, accepted, FP_DEVICE_RETRY_CENTER_FINGER);
@@ -659,6 +662,7 @@ index 00000000..50e12629
 +          g_byte_array_append (result->gallery, (guint8 *) &size_le, sizeof size_le);
 +          g_byte_array_append (result->gallery, feature, (guint) feature_len);
 +          g_byte_array_append (kept_frames, raw, sizeof raw);
++          explicit_bzero (raw, sizeof raw);
 +          queue_progress (task, ++accepted);
 +          if (accepted == ENROLL_STAGES)
 +            {
@@ -809,6 +813,20 @@ index 00000000..50e12629
 +  op->kind = kind;
 +  op->path = g_strdup (fpi_device_get_udev_data (device,
 +                                                 FPI_DEVICE_UDEV_SUBTYPE_MISC));
++  if (op->path == NULL)
++    {
++      operation_free (op);
++      if (kind == OP_ENROLL)
++        fpi_device_enroll_complete (device, NULL,
++                                    fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++      else if (kind == OP_VERIFY)
++        fpi_device_verify_complete (device,
++                                    fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++      else
++        fpi_device_identify_complete (device,
++                                      fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++      return;
++    }
 +
 +  if (kind != OP_ENROLL)
 +    {
