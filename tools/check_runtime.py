@@ -49,6 +49,8 @@ def main():
             raise RuntimeError('Missing GNU_RELRO hardening: ' + name)
         if not re.search(r'\(BIND_NOW\)|\(FLAGS\).*\bBIND_NOW\b|\(FLAGS_1\).*\bNOW\b', dynamic):
             raise RuntimeError('Missing Full RELRO (BIND_NOW) hardening: ' + name)
+        if re.search(r'\(TEXTREL\)|\(FLAGS\).*\bTEXTREL\b', dynamic):
+            raise RuntimeError('Text relocation (TEXTREL) breaks W^X hardening: ' + name)
         stack = re.search(
             r'^\s*GNU_STACK\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+?)\s+(?:0x)?[0-9a-fA-F]+\s*$',
             headers,

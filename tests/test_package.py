@@ -131,7 +131,7 @@ class PackageTests(unittest.TestCase):
         for name in LIBRARIES:
             for defect in ['soname', 'runpath', 'rpath', 'asan', 'sanitizer-symbol', 'non-elf',
                            'elf32', 'machine', 'byte-order', 'executable', 'pie', 'truncated',
-                           'partial-relro', 'no-relro', 'execstack']:
+                           'partial-relro', 'no-relro', 'execstack', 'textrel']:
                 with self.subTest(name=name, defect=defect):
                     self.output = self.root / f'packages-{name}-{defect}'
                     build_library(self.lib, name, defect)

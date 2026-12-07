@@ -35,6 +35,9 @@ def build_library(directory, name, defect=None):
         flags = ['-Wl,-z,norelro,-z,now,-z,noexecstack']
     elif defect == 'execstack':
         flags = ['-Wl,-z,relro,-z,now,-z,execstack']
+    elif defect == 'textrel':
+        source = 'int fixture(void) { return 0; }\n__asm__(".section .text\\n.dc.a fixture\\n");\n'
+        flags = ['-Wl,-z,notext,-z,relro,-z,now,-z,noexecstack']
     elif defect == 'elf32':
         source = 'int fixture(void) { return 0; }\n'
         flags += ['-m32', '-nostdlib']

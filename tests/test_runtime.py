@@ -86,6 +86,7 @@ class RuntimeTests(unittest.TestCase):
             'partial-relro': 'Full RELRO',
             'no-relro': 'GNU_RELRO',
             'execstack': 'GNU_STACK',
+            'textrel': 'TEXTREL',
         }
         for defect, message in expected.items():
             with self.subTest(defect=defect):
