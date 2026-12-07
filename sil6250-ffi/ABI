@@ -15,9 +15,9 @@ by free. Arbitrary non-null invalid pointers cannot be validated by this API.
 
 engine_new returns null on invalid configuration or device-open failure.
 It requires fresh random PSK provisioning by default; setup and handshake
-failures never fall back to public keys in this mode. SIL6250_PSK_MODE
-accepts auto, provision, replay or legacy. Unknown or non-UTF-8 values fail
-before opening the device. auto, replay and legacy are explicit compatibility
+failures never fall back to public keys in this mode. SIL6250_PSK_MODE accepts auto, provision, replay or legacy (ignored when
+Linux AT_SECURE is set, where provision is always enforced). Unknown or
+non-UTF-8 values fail before opening the device. auto, replay and legacy are explicit compatibility
 modes that permit public keys. The legacy fallback key remains shiba.
 Provisioning does not authenticate the sensor against a hardware trust anchor:
 the key blob is obfuscated and recoverable by an observer of the mailbox.
@@ -40,7 +40,8 @@ too small. frame_score returns the best gallery score, or -1 for invalid
 input. gallery_valid reports whether the gallery encoding is accepted.
 frame_matches accepts a threshold from 1 to 200 and returns 1 for a match,
 0 for no match, or -1 for invalid input. It validates the whole gallery before
-matching and stops after the first reference reaching the threshold. Added
+matching and evaluates every reference without early exit to avoid leaking
+which enrolled stage matched. Added
 in interface version 0.2.0; the earlier exports and ABI-0 SONAME are retained.
 
 A gallery contains little-endian u32 lengths followed by serialized Features.

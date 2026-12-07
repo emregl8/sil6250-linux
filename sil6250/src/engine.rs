@@ -18,6 +18,7 @@ use crate::proto::{
     PETAIT_CMD_TLS_DATA, PETAIT_DIR_IN, PETAIT_DIR_OUT, PETAIT_OUTER_TYPE_STD,
 };
 use crate::psk;
+use crate::secret::SecretBox;
 use crate::transport::{
     PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_TX_BUF_SIZE, PETAIC_XFER_DEFER_TX_CLEAR,
     PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
@@ -734,7 +735,8 @@ fn build_ssl_context(
     expected_identity: Option<[u8; psk::IDENTITY_LEN]>,
     verbose: bool,
 ) -> io::Result<SslContext> {
-    let key = Zeroizing::new(*key);
+    let mut key_buf = SecretBox::<[u8; 32]>::zeroed_bytes()?;
+    key_buf.copy_from_slice(key);
     let mut b = SslContextBuilder::new(SslMethod::tls_server())
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     b.set_verify(SslVerifyMode::NONE);
@@ -752,7 +754,7 @@ fn build_ssl_context(
     b.set_max_proto_version(Some(SslVersion::TLS1_2))
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     b.set_psk_server_callback(move |_ssl, identity, psk_buf| {
-        if psk_buf.len() < key.len()
+        if psk_buf.len() < key_buf.len()
             || expected_identity.is_some_and(|want| {
                 !identity.is_some_and(|seen| psk::cstr_identity_matches(seen, &want))
             })
@@ -773,8 +775,8 @@ fn build_ssl_context(
                 );
             }
         }
-        psk_buf[..key.len()].copy_from_slice(&key[..]);
-        Ok(key.len())
+        psk_buf[..key_buf.len()].copy_from_slice(&key_buf[..]);
+        Ok(key_buf.len())
     });
     Ok(b.build())
 }
@@ -833,11 +835,12 @@ fn do_accept(
 /// Blocking; run inside `tokio::task::spawn_blocking` for async callers.
 pub struct Engine {
     // Dropped before freeing `shared` in `Drop`, since `TransportBio` holds a
-    // raw pointer into `shared`. Stored as `NonNull` from `Box::into_raw` (not
-    // `Box`) so mutating `EngineShared` outside active OpenSSL callbacks never
-    // aliases a `Box` unique/noalias pointer held by `TransportBio`.
+    // raw pointer into `shared`. Backed by page-isolated `SecretBox` (storing a
+    // raw `NonNull`, not `Box`) so mutating `EngineShared` outside OpenSSL
+    // callbacks never aliases a `Box` unique/noalias pointer and its pages stay
+    // excluded from core dumps (`MADV_DONTDUMP`) and swap (best-effort `mlock`).
     session: Option<SslStream<TransportBio>>,
-    shared: NonNull<EngineShared>,
+    shared: SecretBox<EngineShared>,
     forced_key: Option<usize>,
     psk_mode: PskMode,
     // Auto mode: the sensor did not ack cmd 0x27, stop offering it.
@@ -853,12 +856,9 @@ unsafe impl Send for Engine {}
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Drop the TLS session (and its `TransportBio` pointer) before Rust
+        // drops `self.shared`.
         self.session = None;
-        // SAFETY: `self.shared` came from `Box::into_raw` in `Engine::open`,
-        // and `self.session` (holding the only `TransportBio` copy) is gone.
-        unsafe {
-            drop(Box::from_raw(self.shared.as_ptr()));
-        }
     }
 }
 
@@ -867,13 +867,13 @@ impl Engine {
     fn shared_mut(&mut self) -> &mut EngineShared {
         // SAFETY: `Engine` is single-threaded and callers never keep this
         // borrow live while `do_accept` or `SslStream` invokes `TransportBio`.
-        unsafe { self.shared.as_mut() }
+        unsafe { self.shared.as_non_null().as_mut() }
     }
 
     /// Open the kernel device at `devpath`. No TLS handshake yet.
     pub fn open(devpath: &str) -> io::Result<Self> {
         let dev = PetaicDev::open(devpath)?;
-        let shared = NonNull::new(Box::into_raw(Box::new(EngineShared {
+        let shared = SecretBox::new(EngineShared {
             dev,
             verbose: false,
             skip_prelude_20: false,
@@ -891,8 +891,7 @@ impl Engine {
             record_host_tx: true,
             hs_trace: Vec::new(),
             hs_trace_len: 0,
-        })))
-        .expect("Box::into_raw returned null");
+        })?;
         Ok(Engine {
             session: None,
             shared,
@@ -1038,7 +1037,7 @@ impl Engine {
         let res = match prelude {
             Ok(()) => {
                 self.shared_mut().handshake_deadline = Some(deadline);
-                let result = do_accept(ssl, TransportBio(self.shared), deadline);
+                let result = do_accept(ssl, TransportBio(self.shared.as_non_null()), deadline);
                 self.shared_mut().handshake_deadline = None;
                 result
             }
@@ -1125,12 +1124,15 @@ impl Engine {
         self.attempts.clear();
         let result = match self.psk_mode {
             PskMode::Legacy => self.legacy_handshake(deadline),
-            PskMode::Provision => self.session_handshake(&KeyPlan::provision()?, deadline),
+            PskMode::Provision => {
+                let plan = SecretBox::new(KeyPlan::provision()?)?;
+                self.session_handshake(&plan, deadline)
+            }
             PskMode::Replay => self.session_handshake(&KeyPlan::replay(), deadline),
             PskMode::Auto => {
                 if !self.provision_refused {
                     // An RNG failure must not cost us the legacy attempt either.
-                    let provisioned = match KeyPlan::provision() {
+                    let provisioned = match KeyPlan::provision().and_then(SecretBox::new) {
                         Ok(plan) => self.session_handshake(&plan, deadline),
                         Err(e) => Err(e),
                     };
@@ -1204,7 +1206,7 @@ impl Engine {
             shared.dev.pause(Duration::from_millis(120))?;
         }
 
-        let mut plain = Zeroizing::new([0u8; IMG_TOTAL]);
+        let mut plain = SecretBox::<[u8; IMG_TOTAL]>::zeroed_bytes()?;
         let mut off = 0usize;
         let deadline = Instant::now() + IMAGE_TRANSFER_TIMEOUT;
         self.shared_mut().image_deadline = Some(deadline);

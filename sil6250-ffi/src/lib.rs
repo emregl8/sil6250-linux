@@ -19,8 +19,33 @@ fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
-fn parse_psk_mode(value: Option<&str>) -> Option<PskMode> {
+fn parse_psk_mode_for_env(at_secure: bool, value: Option<&str>) -> Option<PskMode> {
+    if at_secure {
+        // Never accept an environment downgrade across a privilege boundary.
+        return Some(PskMode::Provision);
+    }
     value.map_or(Some(PskMode::default()), |mode| mode.parse().ok())
+}
+
+#[cfg(test)]
+fn parse_psk_mode(value: Option<&str>) -> Option<PskMode> {
+    parse_psk_mode_for_env(false, value)
+}
+
+fn resolve_psk_mode() -> Option<PskMode> {
+    #[cfg(target_os = "linux")]
+    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) } != 0;
+    #[cfg(not(target_os = "linux"))]
+    let at_secure = false;
+
+    if at_secure {
+        return parse_psk_mode_for_env(true, None);
+    }
+    match std::env::var("SIL6250_PSK_MODE") {
+        Ok(value) => parse_psk_mode_for_env(false, Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_psk_mode_for_env(false, None),
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
 }
 
 #[no_mangle]
@@ -32,12 +57,7 @@ unsafe extern "C" fn sil6250_engine_new(path: *const c_char) -> *mut Engine {
         let Ok(path) = CStr::from_ptr(path).to_str() else {
             return ptr::null_mut();
         };
-        let mode = match std::env::var("SIL6250_PSK_MODE") {
-            Ok(value) => parse_psk_mode(Some(&value)),
-            Err(std::env::VarError::NotPresent) => parse_psk_mode(None),
-            Err(std::env::VarError::NotUnicode(_)) => None,
-        };
-        let Some(mode) = mode else {
+        let Some(mode) = resolve_psk_mode() else {
             return ptr::null_mut();
         };
         let Ok(mut engine) = Engine::open(path) else {
@@ -239,6 +259,7 @@ pub mod fuzzing {
     }
 }
 
+#[cfg(test)]
 fn gallery_score(probe: &Features, gallery: &[u8]) -> Option<i32> {
     Some(probe.verify_against(&parse_gallery(gallery)?))
 }
@@ -247,11 +268,13 @@ fn prepared_match(probe: &Features, gallery: &[Features], threshold: i32) -> i32
     if !(1..=MAX_KPTS as i32).contains(&threshold) {
         return -1;
     }
-    i32::from(
-        gallery
-            .iter()
-            .any(|reference| match_features(probe, reference) >= threshold),
-    )
+    // Evaluate every template in the gallery without short-circuiting so
+    // verification latency does not reveal which enrolled stage matched.
+    let mut matched = false;
+    for reference in gallery {
+        matched |= match_features(probe, reference) >= threshold;
+    }
+    i32::from(matched)
 }
 
 #[no_mangle]
@@ -349,11 +372,14 @@ unsafe extern "C" fn sil6250_frame_score(
         {
             return -1;
         }
+        let Some(gallery) = parse_gallery(std::slice::from_raw_parts(gallery, gallery_len)) else {
+            return -1;
+        };
         let Some(frame) = frame_from_slice(std::slice::from_raw_parts(raw, raw_len)) else {
             return -1;
         };
         let probe = Features::extract(&frame);
-        gallery_score(&probe, std::slice::from_raw_parts(gallery, gallery_len)).unwrap_or(-1)
+        probe.verify_against(&gallery)
     })
 }
 
@@ -404,6 +430,9 @@ mod tests {
         }
         assert_eq!(parse_psk_mode(Some("")), None);
         assert_eq!(parse_psk_mode(Some("unknown")), None);
+        for downgraded in [Some("legacy"), Some("replay"), Some("auto"), Some("invalid"), None] {
+            assert_eq!(parse_psk_mode_for_env(true, downgraded), Some(PskMode::Provision));
+        }
     }
 
     fn gallery_entry() -> Vec<u8> {
@@ -577,6 +606,10 @@ mod tests {
             gallery.push(0);
             assert!(sil6250_gallery_new(gallery.as_ptr(), gallery.len()).is_null());
             assert_eq!(
+                sil6250_frame_score(raw.as_ptr(), raw.len(), gallery.as_ptr(), gallery.len()),
+                -1
+            );
+            assert_eq!(
                 sil6250_frame_matches(raw.as_ptr(), raw.len(), gallery.as_ptr(), gallery.len(), 1),
                 -1
             );
@@ -589,6 +622,23 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn prepared_match_matches_at_any_gallery_position() {
+        let mut state = 0x1234_5678u32;
+        let raw: [u8; IMG_SIZE] = std::array::from_fn(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        });
+        let probe = Features::extract(&Frame::from_raw(&raw));
+        let copy = |f: &Features| Features { kp: f.kp.clone() };
+        let empty = Features { kp: Vec::new() };
+        assert_eq!(prepared_match(&probe, &[copy(&probe), copy(&empty)], 5), 1);
+        assert_eq!(prepared_match(&probe, &[copy(&empty), copy(&probe)], 5), 1);
+        assert_eq!(prepared_match(&probe, &[copy(&empty), empty], 5), 0);
     }
 
     #[test]
