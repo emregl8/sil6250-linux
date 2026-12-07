@@ -14,7 +14,11 @@ base_version=$2
 kernelver=$3
 [[ "$base_version" =~ ^[0-9][A-Za-z0-9._+-]*$ && "$kernelver" =~ ^[A-Za-z0-9._+-]+$ ]] || exit 1
 sources=(Makefile dkms.conf sil6250.c sil6250_irq.h sil6250_uapi.h)
-exec 9>/run/lock/sil6250-dkms.lock
+lock_dir=/run/sil6250
+[[ ! -L "$lock_dir" ]] || { echo "Refusing symlinked lock directory: $lock_dir" >&2; exit 1; }
+install -d -m 0700 -- "$lock_dir"
+[[ -d "$lock_dir" && ! -L "$lock_dir" && ! -L "$lock_dir/dkms.lock" ]] || exit 1
+exec 9>"$lock_dir/dkms.lock"
 flock -x 9
 temporary=$(mktemp -d /usr/src/.sil6250.XXXXXXXX)
 trap 'rm -rf -- "$temporary"' EXIT

@@ -149,7 +149,7 @@ class DkmsHelperTests(unittest.TestCase):
         self.state = self.root / 'state.json'
         self.calls = self.root / 'calls.jsonl'
         helper = (REPO / 'integrations/kernel/install-dkms.sh').read_text()
-        helper = helper.replace('/usr/src', str(self.sources)).replace('/run/lock', str(self.locks))
+        helper = helper.replace('/usr/src', str(self.sources)).replace('/run/sil6250', str(self.locks / 'sil6250'))
         self.helper = self.root / 'install-dkms.sh'
         self.helper.write_text(helper)
         (self.commands / 'id').write_text('#!/bin/sh\n/bin/echo 0\n')
@@ -261,6 +261,21 @@ sys.exit(state.get('install_error', 0) if args[0] == 'install' else 0)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.operations().count('install'), 2)
         self.assertIn('Restoring previously installed', result.stderr)
+
+    def test_lock_directory_is_private_and_rejects_symlink(self):
+        result = self.install('installed')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lock_dir = self.locks / 'sil6250'
+        self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((lock_dir / 'dkms.lock').is_file())
+        shutil.rmtree(lock_dir)
+        target = self.root / 'other'
+        target.mkdir()
+        lock_dir.symlink_to(target, target_is_directory=True)
+        rejected = self.install('installed')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('symlinked lock directory', rejected.stderr)
+        self.assertFalse((target / 'dkms.lock').exists())
 
 
 if __name__ == '__main__':
