@@ -470,6 +470,7 @@ impl PetaicDev {
 
 impl Drop for PetaicDev {
     fn drop(&mut self) {
+        self.clear_tx(PETAIC_TX_BUF_SIZE);
         unsafe {
             let _ = munmap(
                 std::ptr::NonNull::new(self.window.as_ptr() as *mut _).unwrap(),
