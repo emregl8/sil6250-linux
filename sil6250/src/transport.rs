@@ -255,6 +255,14 @@ impl PetaicDev {
         Ok(())
     }
 
+    /// Clear `len` qword-aligned bytes in the TX region without strobing write_done.
+    fn shm_clear_tx(&self, len: usize) {
+        let clear_len = len.min(self.window_size) & !7;
+        unsafe {
+            clear_qwords_volatile(self.window.as_ptr(), clear_len);
+        }
+    }
+
     /// Qword-aligned read from the RX region (+0x200).
     pub fn shm_read(&self, buf: &mut [u8]) -> std::io::Result<()> {
         if buf.len() % 8 != 0
@@ -331,6 +339,7 @@ impl PetaicDev {
         }
 
         let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
+        let _psk_tx_wipe = is_psk_frame(&tx[..frame_len]).then_some(TxClearGuard(self, frame_len));
         let tries = if tries == 0 { 1 } else { tries };
         for _ in 0..tries {
             self.check_control()?;
@@ -400,6 +409,8 @@ impl PetaicDev {
         }
 
         let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
+        let _psk_tx_wipe = (!read_only && is_psk_frame(&tx[..frame_len]))
+            .then_some(TxClearGuard(self, frame_len));
         let tries = if tries == 0 { 1 } else { tries };
         for _ in 0..tries {
             self.check_control()?;
@@ -457,6 +468,22 @@ impl Drop for PetaicDev {
                 self.window_size,
             );
         }
+    }
+}
+
+unsafe fn clear_qwords_volatile(base: *mut u8, len: usize) {
+    let dst = base as *mut u64;
+    for i in 0..(len / 8) {
+        dst.add(i).write_volatile(0u64);
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct TxClearGuard<'a>(&'a PetaicDev, usize);
+
+impl Drop for TxClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.shm_clear_tx(self.1);
     }
 }
 
@@ -534,5 +561,15 @@ mod tests {
         drop(f2);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_qwords_volatile_wipes_tx_prefix_only() {
+        let mut buf = [0xaa_u8; 64];
+        unsafe {
+            clear_qwords_volatile(buf.as_mut_ptr(), 40);
+        }
+        assert!(buf[..40].iter().all(|&b| b == 0));
+        assert!(buf[40..].iter().all(|&b| b == 0xaa));
     }
 }

@@ -47,6 +47,7 @@ unsafe extern "C" fn sil6250_engine_new(path: *const c_char) -> *mut Engine {
             return ptr::null_mut();
         }
         engine.set_psk_mode(mode);
+        engine.set_record_attempts(false);
         Box::into_raw(Box::new(engine))
     })
 }

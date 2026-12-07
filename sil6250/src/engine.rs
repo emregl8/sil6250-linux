@@ -212,6 +212,7 @@ const IMG_CTRL_PARAM: u8 = 0x3c;
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
+const IMG_MAX_RECORDS: i32 = 64;
 const CAPTURE_ATTEMPTS: u32 = 6;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IMAGE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -577,6 +578,7 @@ fn sc_prelude(
     let reg01: &[u8] = &[0x01, 0x08, 0xff, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     let t = bounded_timeout(deadline, 500)?;
     let _ = dev.xfer_raw(0x01, 0x00, 0x08, 0x17, 0x08, reg01, &mut rx[..], 0, t, 0);
+    dev.check_control()?;
     att.key_id_before = read_key_id(dev, deadline);
     if verbose {
         // All zeros on a sensor that has not been keyed since power-up.
@@ -590,8 +592,9 @@ fn sc_prelude(
         send_psk(dev, blob, verbose, att, deadline)?;
     }
     let t = bounded_timeout(deadline, 500)?;
-    if dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx[..], 0, t, 0).is_ok() {
-        att.turn_on_tls = Some(rx[..resp_len(1)].to_vec());
+    match dev.xfer_raw(0x22, 0x01, 0x04, 0x13, 1, &tx[..7], &mut rx[..], 0, t, 0) {
+        Ok(_) => att.turn_on_tls = Some(rx[..resp_len(1)].to_vec()),
+        Err(_) => dev.check_control()?,
     }
     if blob.is_some() {
         dev.pause(Duration::from_millis(SET_PSK_TLS_ON_MS))?;
@@ -603,6 +606,9 @@ fn sc_prelude(
 // ---- image-phase bulk record reader ----------------------------------------
 
 fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
+    if e.rec_idx >= IMG_MAX_RECORDS {
+        return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+    }
     let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
 
     let r = if e.rec_idx == 0 {
@@ -748,6 +754,21 @@ fn validate_peer_identity(seen: Option<&[u8]>, expected: Option<&[u8; psk::IDENT
     Ok(())
 }
 
+fn verify_session_security<S>(stream: &SslStream<S>) -> io::Result<()> {
+    let ssl = stream.ssl();
+    if ssl.version_str() != "TLSv1.2" {
+        return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+    }
+    let cipher_ok = matches!(
+        ssl.current_cipher().map(|c| c.name()),
+        Some("PSK-AES256-GCM-SHA384" | "PSK-AES128-GCM-SHA256")
+    );
+    if !cipher_ok || ssl.session_reused() {
+        return Err(io::Error::from_raw_os_error(nix::libc::EPROTO));
+    }
+    Ok(())
+}
+
 fn do_accept(
     ssl: Ssl,
     bio: TransportBio,
@@ -785,7 +806,9 @@ pub struct Engine {
     psk_mode: PskMode,
     // Auto mode: the sensor did not ack cmd 0x27, stop offering it.
     provision_refused: bool,
+    last_set_psk_acked: bool,
     key_id_readback: bool,
+    record_attempts: bool,
     attempts: Vec<HandshakeAttempt>,
 }
 
@@ -819,7 +842,9 @@ impl Engine {
             forced_key: None,
             psk_mode: PskMode::default(),
             provision_refused: false,
+            last_set_psk_acked: false,
             key_id_readback: false,
+            record_attempts: true,
             attempts: Vec::new(),
         })
     }
@@ -858,6 +883,17 @@ impl Engine {
     /// session established with this on.
     pub fn set_key_id_readback(&mut self, v: bool) {
         self.key_id_readback = v;
+    }
+
+    /// Control whether [`HandshakeAttempt`] transcripts are retained for
+    /// diagnostics (`true` by default). Production callers such as FFI disable
+    /// this so handshake transcripts and identity digests are zeroized and
+    /// dropped immediately after validation.
+    pub fn set_record_attempts(&mut self, v: bool) {
+        self.record_attempts = v;
+        if !v {
+            self.attempts.clear();
+        }
     }
 
     /// Force a specific fallback PSK by name (`"shiba"` etc.); `None` cycles
@@ -975,6 +1011,7 @@ impl Engine {
         }
 
         let res = res.and_then(|stream| {
+            verify_session_security(&stream)?;
             validate_peer_identity(att.identity.as_deref(), att.expected_identity.as_ref())?;
             Ok(stream)
         });
@@ -994,7 +1031,10 @@ impl Engine {
                 Err(e)
             }
         };
-        self.attempts.push(att);
+        self.last_set_psk_acked = att.set_psk_acked;
+        if self.record_attempts {
+            self.attempts.push(att);
+        }
         res
     }
 
@@ -1041,7 +1081,7 @@ impl Engine {
                     // choked on it): don't offer it again on this engine. An
                     // acked key whose handshake then failed may just be a
                     // flaky handshake, so that is retried next time round.
-                    if self.attempts.last().is_some_and(|a| !a.set_psk_acked) {
+                    if !self.last_set_psk_acked {
                         self.provision_refused = true;
                     }
                     if self.shared.verbose {
@@ -1381,6 +1421,7 @@ mod tests {
         assert!(!reused1);
         assert!(!s1.ssl().session_reused());
         assert_eq!(s1.ssl().current_cipher().unwrap().name(), "PSK-AES256-GCM-SHA384");
+        verify_session_security(&s1).unwrap();
 
         let (host2, dev2) = UnixStream::pair().unwrap();
         host2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1389,5 +1430,6 @@ mod tests {
         let (_, reused2) = c2.join().unwrap().unwrap();
         assert!(!reused2);
         assert!(!s2.ssl().session_reused());
+        verify_session_security(&s2).unwrap();
     }
 }
