@@ -25,6 +25,8 @@ main(void)
     assert(probe != NULL);
     assert(sil6250_gallery_new(malformed, sizeof malformed) == NULL);
     assert(sil6250_probe_matches(probe, NULL, 5) == -1);
+    assert(sil6250_probe_score(probe, NULL) == -1);
+    assert(sil6250_probe_score(NULL, NULL) == -1);
     sil6250_probe_free(probe);
     sil6250_probe_free(NULL);
     sil6250_gallery_free(NULL);

@@ -45,6 +45,8 @@ Sil6250Probe *sil6250_probe_new(const uint8_t *raw, size_t len);
 void sil6250_probe_free(Sil6250Probe *probe);
 int32_t sil6250_probe_matches(const Sil6250Probe *probe,
                               const Sil6250Gallery *gallery, int32_t threshold);
+int32_t sil6250_probe_score(const Sil6250Probe *probe,
+                            const Sil6250Gallery *gallery);
 
 #ifdef __cplusplus
 }

@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/sil6250.c b/libfprint/drivers/sil6250.c
 new file mode 100644
-index 00000000..ecfa2f98
+index 00000000..50e12629
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,1019 @@
+@@ -0,0 +1,1038 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -552,13 +552,10 @@ index 00000000..ecfa2f98
 +                                       "Could not extract SIL6250 probe");
 +              goto out;
 +            }
-+          guint count = op->kind == OP_VERIFY ? 1 : op->galleries->len;
-+          for (guint i = 0; i < count; i++)
++          if (op->kind == OP_VERIFY)
 +            {
-+              Sil6250Gallery *gallery = op->kind == OP_VERIFY ? op->gallery :
-+                                       g_ptr_array_index (op->galleries, i);
-+              gint matched = sil6250_probe_matches (probe, gallery, MATCH_THRESHOLD);
-+              fp_dbg ("scan quality %.3f, gallery %u match %d", quality, i, matched);
++              gint matched = sil6250_probe_matches (probe, op->gallery, MATCH_THRESHOLD);
++              fp_dbg ("scan quality %.3f, verify match %d", quality, matched);
 +              if (matched < 0)
 +                {
 +                  g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
@@ -568,8 +565,29 @@ index 00000000..ecfa2f98
 +              if (matched == 1)
 +                {
 +                  result->matched = TRUE;
-+                  result->match_index = (gint) i;
-+                  break;
++                  result->match_index = 0;
++                }
++            }
++          else
++            {
++              gint best_score = MATCH_THRESHOLD - 1;
++              for (guint i = 0; i < op->galleries->len; i++)
++                {
++                  Sil6250Gallery *gallery = g_ptr_array_index (op->galleries, i);
++                  gint score = sil6250_probe_score (probe, gallery);
++                  fp_dbg ("scan quality %.3f, gallery %u score %d", quality, i, score);
++                  if (score < 0)
++                    {
++                      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                                               "Invalid SIL6250 enrollment data");
++                      goto out;
++                    }
++                  if (score > best_score)
++                    {
++                      best_score = score;
++                      result->matched = TRUE;
++                      result->match_index = (gint) i;
++                    }
 +                }
 +            }
 +          if (g_cancellable_is_cancelled (cancellable) ||
@@ -624,6 +642,7 @@ index 00000000..ecfa2f98
 +        {
 +          if (++redundant >= MAX_REDUNDANT)
 +            break;
++          queue_progress_retry (task, accepted, FP_DEVICE_RETRY_CENTER_FINGER);
 +        }
 +      else
 +        {
@@ -1036,7 +1055,7 @@ index f11533ca..f285c9de 100644
      'virtual_image' : files('drivers/virtual-image.c'),
      'virtual_device' : files('drivers/virtual-device.c'),
 diff --git a/meson.build b/meson.build
-index ab09dc1d..b12f1d7f 100644
+index ab09dc1d..3480c2bc 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -150,6 +150,7 @@ drivers_info = {
@@ -1081,7 +1100,7 @@ index ab09dc1d..b12f1d7f 100644
  endforeach
  
 +if 'sil6250' in drivers
-+    optional_deps += dependency('sil6250-ffi', version: '>= 0.2.0')
++    optional_deps += dependency('sil6250-ffi', version: '>= 0.3.0')
 +endif
 +
  if udev_rules.disabled()
@@ -1113,10 +1132,10 @@ index d218e04d..3e8df9af 100644
      'fpi-ssm',
 diff --git a/tests/test-sil6250.c b/tests/test-sil6250.c
 new file mode 100644
-index 00000000..e1075bd2
+index 00000000..c02113ec
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,1079 @@
+@@ -0,0 +1,1142 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
@@ -1144,6 +1163,9 @@ index 00000000..e1075bd2
 +  gint probes_freed;
 +  gint lifts;
 +  gint scores[4];
++  gint gallery_scores[8];
++  gboolean use_gallery_scores;
++  gint duplicate_scans;
 +  gfloat qualities[4];
 +  gboolean open_error;
 +  gint open_failures_remaining;
@@ -1261,6 +1283,11 @@ index 00000000..e1075bd2
 +  (void) raw;
 +  (void) reference;
 +  (void) raw_len;
++  if (mock.duplicate_scans > 0)
++    {
++      mock.duplicate_scans--;
++      return 0.95f;
++    }
 +  return 0.0f;
 +}
 +
@@ -1346,6 +1373,15 @@ index 00000000..e1075bd2
 +{
 +  return sil6250_frame_matches (probe->raw, sizeof probe->raw,
 +                                gallery->bytes, sizeof gallery->bytes, threshold);
++}
++
++int32_t
++sil6250_probe_score (const Sil6250Probe *probe, const Sil6250Gallery *gallery)
++{
++  if (mock.use_gallery_scores && gallery->bytes[7] < G_N_ELEMENTS (mock.gallery_scores))
++    return mock.gallery_scores[gallery->bytes[7]];
++  return sil6250_frame_score (probe->raw, sizeof probe->raw,
++                              gallery->bytes, sizeof gallery->bytes);
 +}
 +
 +typedef struct
@@ -1708,6 +1744,30 @@ index 00000000..e1075bd2
 +}
 +
 +static void
++test_identify_picks_highest_score (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GPtrArray) prints = g_ptr_array_new ();
++  g_autoptr(FpPrint) second = make_print (fixture->device, 2);
++  g_autoptr(FpPrint) third = make_print (fixture->device, 3);
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(GError) error = NULL;
++  (void) data;
++  mock.use_gallery_scores = TRUE;
++  mock.gallery_scores[1] = 5;
++  mock.gallery_scores[2] = 18;
++  mock.gallery_scores[3] = 9;
++  g_ptr_array_add (prints, fixture->print);
++  g_ptr_array_add (prints, second);
++  g_ptr_array_add (prints, third);
++  g_assert_true (fp_device_identify_sync (fixture->device, prints, NULL,
++                                          NULL, NULL, &match, NULL, &error));
++  g_assert_no_error (error);
++  g_assert_true (match == second);
++  g_assert_cmpint (mock.extractions, ==, 1);
++  g_assert_cmpint (mock.preparations, ==, 3);
++}
++
++static void
 +test_enroll (Fixture *fixture, gconstpointer data)
 +{
 +  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
@@ -1771,6 +1831,26 @@ index 00000000..e1075bd2
 +  g_assert_cmpint (counts.retry_stage, ==, 0);
 +  g_assert_cmpint (counts.stages, ==, 15);
 +  g_assert_cmpint (mock.captures, ==, 16);
++  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++static void
++test_enroll_duplicate_retry (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++  EnrollProgressCounts counts = { 0, 0, -1 };
++  (void) data;
++  mock.duplicate_scans = 2;
++  print = fp_device_enroll_sync (fixture->device, template, NULL,
++                                 on_enroll_progress, &counts, &error);
++  g_assert_no_error (error);
++  g_assert_nonnull (print);
++  g_assert_cmpint (counts.retries, ==, 2);
++  g_assert_cmpint (counts.retry_stage, ==, 1);
++  g_assert_cmpint (counts.stages, ==, 15);
++  g_assert_cmpint (mock.captures, ==, 17);
 +  g_assert_cmpint (mock.freed, ==, 1);
 +}
 +
@@ -2187,10 +2267,12 @@ index 00000000..e1075bd2
 +  ADD_TEST ("verify/suspend-reopen-retry", test_verify_suspend_reopen_retry);
 +  ADD_TEST ("identify/empty", test_empty_identify);
 +  ADD_TEST ("identify/gallery-index", test_identify_gallery_index);
++  ADD_TEST ("identify/highest-score", test_identify_picks_highest_score);
 +  ADD_TEST ("identify/repeated-low-quality", test_repeated_low_quality_identify);
 +  ADD_TEST ("identify/suspend-resume", test_identify_suspend_resume);
 +  ADD_TEST ("enroll/complete", test_enroll);
 +  ADD_TEST ("enroll/low-quality-retry", test_enroll_low_quality_retry);
++  ADD_TEST ("enroll/duplicate-retry", test_enroll_duplicate_retry);
 +  ADD_TEST ("enroll/cancel", test_cancel_enroll);
 +  ADD_TEST ("enroll/suspend", test_enroll_suspend);
 +#undef ADD_TEST

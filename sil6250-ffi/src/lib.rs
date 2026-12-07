@@ -289,6 +289,19 @@ unsafe extern "C" fn sil6250_probe_matches(
 }
 
 #[no_mangle]
+unsafe extern "C" fn sil6250_probe_score(
+    probe: *const Probe,
+    gallery: *const Gallery,
+) -> i32 {
+    ffi_guard(-1, || {
+        if probe.is_null() || gallery.is_null() {
+            return -1;
+        }
+        (*probe).0.verify_against(&(*gallery).0)
+    })
+}
+
+#[no_mangle]
 unsafe extern "C" fn sil6250_gallery_valid(gallery: *const u8, gallery_len: usize) -> bool {
     ffi_guard(false, || {
         if gallery.is_null() || gallery_len == 0 || gallery_len > MAX_GALLERY_BYTES {
@@ -461,6 +474,7 @@ mod tests {
             assert!(sil6250_gallery_new(ptr::null(), 0).is_null());
             assert!(sil6250_probe_new(ptr::null(), IMG_SIZE).is_null());
             assert_eq!(sil6250_probe_matches(ptr::null(), ptr::null(), 5), -1);
+            assert_eq!(sil6250_probe_score(ptr::null(), ptr::null()), -1);
             assert_eq!(
                 sil6250_engine_capture(ptr::null_mut(), 1, output.as_mut_ptr(), 4),
                 -1
@@ -505,6 +519,9 @@ mod tests {
             let prepared = sil6250_gallery_new(gallery.as_ptr(), gallery.len());
             let prepared_probe = sil6250_probe_new(raw.as_ptr(), raw.len());
             assert!(!prepared.is_null() && !prepared_probe.is_null());
+            assert_eq!(sil6250_probe_score(prepared_probe, prepared), score);
+            assert_eq!(sil6250_probe_score(prepared_probe, ptr::null()), -1);
+            assert_eq!(sil6250_probe_score(ptr::null(), prepared), -1);
             for threshold in 1..=MAX_KPTS as i32 {
                 assert_eq!(
                     sil6250_probe_matches(prepared_probe, prepared, threshold),

@@ -51,8 +51,9 @@ Interface version 0.3.0 adds engine_set_control and prepared matching handles.
 gallery_new validates and owns a parsed copy of the complete enrollment; it
 returns null for invalid data. probe_new extracts and owns one image's features.
 probe_matches uses these immutable handles with the same threshold and decision
-rules as frame_matches. Both handles can be reused within an operation; release
-each exactly once with its matching free function. Free accepts null. Do not use
+rules as frame_matches. probe_score returns the best inlier score for a prepared
+probe and gallery, or -1 for null handles. Both handles can be reused within an
+operation; release each exactly once with its matching free function. Free accepts null. Do not use
 a handle after freeing it, free it concurrently with matching, or pass a handle
 of a different type. No enrollment format or matching threshold is changed.
 
