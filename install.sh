@@ -48,6 +48,12 @@ Environment=LD_BIND_NOW=1
 Environment=SIL6250_PSK_MODE=provision
 NoNewPrivileges=yes
 MemoryDenyWriteExecute=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+PrivateIPC=yes
+KeyringMode=private
 DevicePolicy=closed
 DeviceAllow=/dev/sil6250 rw
 CapabilityBoundingSet=
@@ -66,6 +72,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 IPAddressDeny=any
 UMask=0077
 LimitCORE=0
