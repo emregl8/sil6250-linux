@@ -63,6 +63,15 @@ unsafe extern "C" fn sil6250_engine_free(engine: *mut Engine) {
 
 type Cancelled = unsafe extern "C" fn(*mut c_void) -> i32;
 
+#[derive(Clone, Copy)]
+struct SendUserData(*mut c_void);
+
+// SAFETY: `user_data` is only passed back to the caller-supplied `cancelled`
+// callback on the thread driving the engine; the C API contract requires the
+// callback and pointer to be valid for that lifetime.
+unsafe impl Send for SendUserData {}
+unsafe impl Sync for SendUserData {}
+
 #[no_mangle]
 unsafe extern "C" fn sil6250_engine_set_control(
     engine: *mut Engine,
@@ -74,10 +83,13 @@ unsafe extern "C" fn sil6250_engine_set_control(
         if engine.is_null() || timeout_ms == 0 {
             return false;
         }
-        let address = user_data as usize;
+        let user_data = SendUserData(user_data);
         let control = sil6250::control::OperationControl::new(
             Duration::from_millis(timeout_ms as u64),
-            move || cancelled.is_some_and(|callback| callback(address as *mut c_void) != 0),
+            move || {
+                let data = user_data;
+                cancelled.is_some_and(|callback| callback(data.0) != 0)
+            },
         );
         (*engine).set_control(control);
         true

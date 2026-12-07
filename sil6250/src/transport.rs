@@ -258,9 +258,11 @@ impl PetaicDev {
 
     /// Clear `len` qword-aligned bytes in the TX region without strobing write_done.
     pub fn clear_tx(&self, len: usize) {
-        let clear_len = len.min(self.window_size) & !7;
+        let clear_qwords = (len.min(self.window_size) & !7) / 8;
+        let base = self.window.as_ptr();
+        debug_assert_eq!(base as usize % std::mem::align_of::<u64>(), 0);
         unsafe {
-            clear_qwords_volatile(self.window.as_ptr(), clear_len);
+            clear_qwords_volatile(base as *mut u64, clear_qwords);
         }
     }
 
@@ -480,9 +482,8 @@ impl Drop for PetaicDev {
     }
 }
 
-unsafe fn clear_qwords_volatile(base: *mut u8, len: usize) {
-    let dst = base as *mut u64;
-    for i in 0..(len / 8) {
+unsafe fn clear_qwords_volatile(dst: *mut u64, qwords: usize) {
+    for i in 0..qwords {
         dst.add(i).write_volatile(0u64);
     }
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -599,11 +600,11 @@ mod tests {
 
     #[test]
     fn clear_qwords_volatile_wipes_tx_prefix_only() {
-        let mut buf = [0xaa_u8; 64];
+        let mut buf = [0xaaaa_aaaa_aaaa_aaaa_u64; 8];
         unsafe {
-            clear_qwords_volatile(buf.as_mut_ptr(), 40);
+            clear_qwords_volatile(buf.as_mut_ptr(), 5);
         }
-        assert!(buf[..40].iter().all(|&b| b == 0));
-        assert!(buf[40..].iter().all(|&b| b == 0xaa));
+        assert!(buf[..5].iter().all(|&q| q == 0));
+        assert!(buf[5..].iter().all(|&q| q == 0xaaaa_aaaa_aaaa_aaaa));
     }
 }

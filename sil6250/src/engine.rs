@@ -832,10 +832,12 @@ fn do_accept(
 ///
 /// Blocking; run inside `tokio::task::spawn_blocking` for async callers.
 pub struct Engine {
-    // Must be declared before `shared` so it is dropped first,
-    // since TransportBio holds a raw pointer into shared.
+    // Dropped before freeing `shared` in `Drop`, since `TransportBio` holds a
+    // raw pointer into `shared`. Stored as `NonNull` from `Box::into_raw` (not
+    // `Box`) so mutating `EngineShared` outside active OpenSSL callbacks never
+    // aliases a `Box` unique/noalias pointer held by `TransportBio`.
     session: Option<SslStream<TransportBio>>,
-    shared: Box<EngineShared>,
+    shared: NonNull<EngineShared>,
     forced_key: Option<usize>,
     psk_mode: PskMode,
     // Auto mode: the sensor did not ack cmd 0x27, stop offering it.
@@ -849,31 +851,51 @@ pub struct Engine {
 // SAFETY: Engine is self-contained and used from one thread at a time.
 unsafe impl Send for Engine {}
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.session = None;
+        // SAFETY: `self.shared` came from `Box::into_raw` in `Engine::open`,
+        // and `self.session` (holding the only `TransportBio` copy) is gone.
+        unsafe {
+            drop(Box::from_raw(self.shared.as_ptr()));
+        }
+    }
+}
+
 impl Engine {
+    #[inline]
+    fn shared_mut(&mut self) -> &mut EngineShared {
+        // SAFETY: `Engine` is single-threaded and callers never keep this
+        // borrow live while `do_accept` or `SslStream` invokes `TransportBio`.
+        unsafe { self.shared.as_mut() }
+    }
+
     /// Open the kernel device at `devpath`. No TLS handshake yet.
     pub fn open(devpath: &str) -> io::Result<Self> {
         let dev = PetaicDev::open(devpath)?;
+        let shared = NonNull::new(Box::into_raw(Box::new(EngineShared {
+            dev,
+            verbose: false,
+            skip_prelude_20: false,
+            phase: Phase::Handshake,
+            rec: [0; 4096],
+            rec_len: 0,
+            rec_off: 0,
+            rec_idx: 0,
+            last_head: [0; 16],
+            hs_leftover: [0; 512],
+            hs_leftover_len: 0,
+            hs_leftover_off: 0,
+            handshake_deadline: None,
+            image_deadline: None,
+            record_host_tx: true,
+            hs_trace: Vec::new(),
+            hs_trace_len: 0,
+        })))
+        .expect("Box::into_raw returned null");
         Ok(Engine {
             session: None,
-            shared: Box::new(EngineShared {
-                dev,
-                verbose: false,
-                skip_prelude_20: false,
-                phase: Phase::Handshake,
-                rec: [0; 4096],
-                rec_len: 0,
-                rec_off: 0,
-                rec_idx: 0,
-                last_head: [0; 16],
-                hs_leftover: [0; 512],
-                hs_leftover_len: 0,
-                hs_leftover_off: 0,
-                handshake_deadline: None,
-                image_deadline: None,
-                record_host_tx: true,
-                hs_trace: Vec::new(),
-                hs_trace_len: 0,
-            }),
+            shared,
             forced_key: None,
             psk_mode: PskMode::default(),
             provision_refused: false,
@@ -885,18 +907,19 @@ impl Engine {
     }
 
     pub fn set_control(&mut self, control: crate::control::OperationControl) {
-        self.shared.dev.set_control(control);
+        self.shared_mut().dev.set_control(control);
     }
 
     pub fn set_verbose(&mut self, v: bool) {
-        self.shared.verbose = v;
-        self.shared.dev.verbose = v;
+        let shared = self.shared_mut();
+        shared.verbose = v;
+        shared.dev.verbose = v;
     }
 
     /// With verbose on: dump whole mailbox frames, not just the first 32
     /// bytes. For diagnostic tools; far too noisy for the daemon's journal.
     pub fn set_full_dump(&mut self, v: bool) {
-        self.shared.dev.dump_full = v;
+        self.shared_mut().dev.dump_full = v;
     }
 
     /// Choose where the handshake PSK comes from (default [`PskMode::Provision`]).
@@ -926,7 +949,7 @@ impl Engine {
     /// dropped immediately after validation.
     pub fn set_record_attempts(&mut self, v: bool) {
         self.record_attempts = v;
-        self.shared.record_host_tx = v;
+        self.shared_mut().record_host_tx = v;
         if !v {
             self.attempts.clear();
         }
@@ -953,25 +976,28 @@ impl Engine {
 
     fn session_drop(&mut self) {
         self.session = None;
-        self.shared.rec.zeroize();
-        self.shared.rec_len = 0;
-        self.shared.rec_off = 0;
-        self.shared.last_head.zeroize();
-        self.shared.hs_leftover.zeroize();
-        self.shared.hs_leftover_len = 0;
-        self.shared.hs_leftover_off = 0;
+        let shared = self.shared_mut();
+        shared.rec.zeroize();
+        shared.rec_len = 0;
+        shared.rec_off = 0;
+        shared.last_head.zeroize();
+        shared.hs_leftover.zeroize();
+        shared.hs_leftover_len = 0;
+        shared.hs_leftover_off = 0;
     }
 
     fn session_handshake(&mut self, plan: &KeyPlan, deadline: Instant) -> io::Result<()> {
         self.session_drop();
-        self.shared.phase = Phase::Handshake;
-        for (_, buf) in &mut self.shared.hs_trace {
-            buf.zeroize();
-        }
-        self.shared.hs_trace.clear();
-        self.shared.hs_trace_len = 0;
-
-        let verbose = self.shared.verbose;
+        let verbose = {
+            let shared = self.shared_mut();
+            shared.phase = Phase::Handshake;
+            for (_, buf) in &mut shared.hs_trace {
+                buf.zeroize();
+            }
+            shared.hs_trace.clear();
+            shared.hs_trace_len = 0;
+            shared.verbose
+        };
         if verbose {
             eprintln!(
                 "[engine] handshake with key '{}'{}",
@@ -998,28 +1024,28 @@ impl Engine {
         let ctx = build_ssl_context(&plan.key, att.expected_identity, verbose)?;
         let ssl = Ssl::new(&ctx).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        let prelude = sc_prelude(
-            &mut self.shared.dev,
-            self.shared.skip_prelude_20,
-            plan.blob.as_ref(),
-            verbose,
-            &mut att,
-            Some(deadline),
-        );
+        let prelude = {
+            let shared = self.shared_mut();
+            sc_prelude(
+                &mut shared.dev,
+                shared.skip_prelude_20,
+                plan.blob.as_ref(),
+                verbose,
+                &mut att,
+                Some(deadline),
+            )
+        };
         let res = match prelude {
             Ok(()) => {
-                // SAFETY: shared is heap-allocated (Box) so the pointer is stable for
-                // the lifetime of Engine. session is dropped before shared (field order).
-                let ptr = unsafe { NonNull::new_unchecked(&mut *self.shared as *mut EngineShared) };
-                self.shared.handshake_deadline = Some(deadline);
-                let result = do_accept(ssl, TransportBio(ptr), deadline);
-                self.shared.handshake_deadline = None;
+                self.shared_mut().handshake_deadline = Some(deadline);
+                let result = do_accept(ssl, TransportBio(self.shared), deadline);
+                self.shared_mut().handshake_deadline = None;
                 result
             }
             Err(e) => Err(e),
         };
 
-        att.tls = std::mem::take(&mut self.shared.hs_trace);
+        att.tls = std::mem::take(&mut self.shared_mut().hs_trace);
         let from_sensor: Zeroizing<Vec<u8>> = Zeroizing::new(
             att.tls
                 .iter()
@@ -1030,7 +1056,7 @@ impl Engine {
         att.identity = psk::client_psk_identity(&from_sensor);
 
         if self.key_id_readback {
-            att.key_id_after = read_key_id(&mut self.shared.dev, Some(deadline));
+            att.key_id_after = read_key_id(&mut self.shared_mut().dev, Some(deadline));
             if verbose {
                 let id = att.key_id_after.as_deref().and_then(psk::key_id_from_response);
                 eprintln!(
@@ -1079,7 +1105,7 @@ impl Engine {
             return self.session_handshake(&KeyPlan::ring(k), deadline);
         }
         for k in 0..PSK_KEYS.len() {
-            self.shared.dev.check_control()?;
+            self.shared_mut().dev.check_control()?;
             if Instant::now() >= deadline {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
@@ -1091,7 +1117,7 @@ impl Engine {
     }
 
     fn session_ensure(&mut self) -> io::Result<()> {
-        self.shared.dev.check_control()?;
+        self.shared_mut().dev.check_control()?;
         if self.session.is_some() {
             return Ok(());
         }
@@ -1109,10 +1135,10 @@ impl Engine {
                         Err(e) => Err(e),
                     };
                     if provisioned.is_ok() {
-                        return self.shared.dev.check_control();
+                        return self.shared_mut().dev.check_control();
                     }
                     // Sleep or cancellation says nothing about firmware support.
-                    self.shared.dev.check_control()?;
+                    self.shared_mut().dev.check_control()?;
                     // No ack means this firmware does not take cmd 0x27 (or
                     // choked on it): don't offer it again on this engine. An
                     // acked key whose handshake then failed may just be a
@@ -1120,17 +1146,17 @@ impl Engine {
                     if !self.last_set_psk_acked {
                         self.provision_refused = true;
                     }
-                    if self.shared.verbose {
+                    if self.shared_mut().verbose {
                         eprintln!("[engine] provisioning failed; falling back to legacy keys");
                     }
                     // Let the sensor settle; the legacy attempt then restarts
                     // from a full prelude, exactly as it did before cmd 0x27.
-                    self.shared.dev.pause(Duration::from_millis(150))?;
+                    self.shared_mut().dev.pause(Duration::from_millis(150))?;
                 }
                 self.legacy_handshake(deadline)
             }
         };
-        self.shared.dev.check_control()?;
+        self.shared_mut().dev.check_control()?;
         result
     }
 
@@ -1150,7 +1176,7 @@ impl Engine {
     /// Firmware version (cmd 0x1b), e.g. `[0, 0, 32, 15]`.
     pub fn firmware_version(&mut self) -> io::Result<[u8; 4]> {
         let mut fw = [0u8; 4];
-        self.shared.dev.xfer(
+        self.shared_mut().dev.xfer(
             PETAIT_CMD_INIT, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut fw, 4, 3, 10,
         )?;
         Ok(fw)
@@ -1161,24 +1187,27 @@ impl Engine {
         img: &mut [u8; IMG_SIZE],
         finger_ms: u32,
     ) -> io::Result<()> {
-        self.shared.phase = Phase::Image;
-        self.shared.rec_len = 0;
-        self.shared.rec_off = 0;
-        self.shared.rec_idx = 0;
-        self.shared.last_head = [0; 16];
+        {
+            let shared = self.shared_mut();
+            shared.phase = Phase::Image;
+            shared.rec_len = 0;
+            shared.rec_off = 0;
+            shared.rec_idx = 0;
+            shared.last_head = [0; 16];
 
-        if !poll_finger_state(&mut self.shared.dev, finger_ms, 0x01)? {
-            return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+            if !poll_finger_state(&mut shared.dev, finger_ms, 0x01)? {
+                return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+            }
+
+            // Arm only after finger is confirmed down; 0x37 is one-shot.
+            request_image(&mut shared.dev)?;
+            shared.dev.pause(Duration::from_millis(120))?;
         }
-
-        // Arm only after finger is confirmed down; 0x37 is one-shot.
-        request_image(&mut self.shared.dev)?;
-        self.shared.dev.pause(Duration::from_millis(120))?;
 
         let mut plain = Zeroizing::new([0u8; IMG_TOTAL]);
         let mut off = 0usize;
         let deadline = Instant::now() + IMAGE_TRANSFER_TIMEOUT;
-        self.shared.image_deadline = Some(deadline);
+        self.shared_mut().image_deadline = Some(deadline);
         let read_res = (|| -> io::Result<()> {
             let ssl = self
                 .session
@@ -1202,17 +1231,21 @@ impl Engine {
             }
             Ok(())
         })();
-        self.shared.image_deadline = None;
-        self.shared.rec.zeroize();
-        self.shared.rec_len = 0;
-        self.shared.rec_off = 0;
-        self.shared.last_head.zeroize();
+        let verbose = {
+            let shared = self.shared_mut();
+            shared.image_deadline = None;
+            shared.rec.zeroize();
+            shared.rec_len = 0;
+            shared.rec_off = 0;
+            shared.last_head.zeroize();
+            shared.verbose
+        };
         read_res?;
 
         let want = checksum(&plain[..IMG_SIZE]);
         let got = u32::from_le_bytes(plain[IMG_SIZE..IMG_SIZE + 4].try_into().unwrap());
         if want != got {
-            if self.shared.verbose {
+            if verbose {
                 eprintln!(
                     "[engine] checksum mismatch got 0x{:08x} want 0x{:08x}",
                     got, want
@@ -1231,26 +1264,29 @@ impl Engine {
     pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
         let mut img = Zeroizing::new([0u8; IMG_SIZE]);
         for attempt in 0..CAPTURE_ATTEMPTS {
-            self.shared.dev.check_control()?;
+            self.shared_mut().dev.check_control()?;
             self.session_ensure()?;
             let fm = if attempt == 0 { finger_ms } else { 3000 };
             match self.capture_through_session(&mut img, fm) {
-                Ok(()) => { self.shared.dev.check_control()?; return Ok(*img); },
+                Ok(()) => {
+                    self.shared_mut().dev.check_control()?;
+                    return Ok(*img);
+                }
                 Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) && attempt == 0 => {
-                    self.shared.dev.check_control()?;
+                    self.shared_mut().dev.check_control()?;
                     return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
                 }
                 Err(e) => {
                     self.session_drop();
-                    self.shared.dev.check_control()?;
-                    if self.shared.verbose {
+                    self.shared_mut().dev.check_control()?;
+                    if self.shared_mut().verbose {
                         eprintln!(
                             "[engine] attempt {} failed ({}); re-handshaking",
                             attempt + 1,
                             e
                         );
                     }
-                    self.shared.dev.pause(Duration::from_millis(150))?;
+                    self.shared_mut().dev.pause(Duration::from_millis(150))?;
                 }
             }
         }
@@ -1259,7 +1295,7 @@ impl Engine {
 
     /// Wait for the finger to lift (returns `true`) or for `timeout_ms` to elapse.
     pub fn wait_finger_up(&mut self, timeout_ms: u32) -> bool {
-        poll_finger_state(&mut self.shared.dev, timeout_ms, 0x00).unwrap_or(false)
+        poll_finger_state(&mut self.shared_mut().dev, timeout_ms, 0x00).unwrap_or(false)
     }
 }
 
