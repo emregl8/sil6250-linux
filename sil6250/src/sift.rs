@@ -240,9 +240,14 @@ mod serialization_tests {
 
 // ---- Gaussian blur (zero-clamped border) -----------------------------------
 
-fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
+fn gaussian_blur_with_tmp(
+    inp: &[f32; PM_N],
+    out: &mut [f32; PM_N],
+    tmp: &mut [f32; PM_N],
+    sigma: f32,
+) {
     let r = (3.0f32 * sigma + 0.5) as usize;
-    let r = r.max(1).min(31);
+    let r = r.clamp(1, 31);
     let klen = 2 * r + 1;
     let mut k = [0f32; 64];
     let mut ksum = 0.0f32;
@@ -255,7 +260,6 @@ fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
         k[i] /= ksum;
     }
 
-    let mut tmp = Zeroizing::new([0f32; PM_N]);
     // Horizontal pass: separate interior (no border clamping) from edges.
     for y in 0..PM_H {
         let src = &inp[y * PM_W..(y + 1) * PM_W];
@@ -352,49 +356,91 @@ impl Zeroize for Candidate {
     }
 }
 
+struct ExtractScratch {
+    tmp: [f32; PM_N],
+    sm: [f32; PM_N],
+    gx: [f32; PM_N],
+    gy: [f32; PM_N],
+    a: [f32; PM_N],
+    b: [f32; PM_N],
+    c: [f32; PM_N],
+    ta: [f32; PM_N],
+    tb: [f32; PM_N],
+    tc: [f32; PM_N],
+    resp: [f32; PM_N],
+    ori_bin: [u8; PM_N],
+}
+
+impl ExtractScratch {
+    fn new() -> Self {
+        Self {
+            tmp: [0.0; PM_N],
+            sm: [0.0; PM_N],
+            gx: [0.0; PM_N],
+            gy: [0.0; PM_N],
+            a: [0.0; PM_N],
+            b: [0.0; PM_N],
+            c: [0.0; PM_N],
+            ta: [0.0; PM_N],
+            tb: [0.0; PM_N],
+            tc: [0.0; PM_N],
+            resp: [0.0; PM_N],
+            ori_bin: [0; PM_N],
+        }
+    }
+}
+
+impl Drop for ExtractScratch {
+    fn drop(&mut self) {
+        self.tmp.zeroize();
+        self.sm.zeroize();
+        self.gx.zeroize();
+        self.gy.zeroize();
+        self.a.zeroize();
+        self.b.zeroize();
+        self.c.zeroize();
+        self.ta.zeroize();
+        self.tb.zeroize();
+        self.tc.zeroize();
+        self.resp.zeroize();
+        self.ori_bin.zeroize();
+    }
+}
+
 fn detect_scale(
     img: &[f32; PM_N],
     sigma: f32,
     cand: &mut Vec<Candidate>,
     cap: usize,
+    ws: &mut ExtractScratch,
 ) {
-    let mut sm = Zeroizing::new([0f32; PM_N]);
-    let mut gx = Zeroizing::new([0f32; PM_N]);
-    let mut gy = Zeroizing::new([0f32; PM_N]);
-    let mut a = Zeroizing::new([0f32; PM_N]);
-    let mut b = Zeroizing::new([0f32; PM_N]);
-    let mut c = Zeroizing::new([0f32; PM_N]);
-    let mut resp = Zeroizing::new([0f32; PM_N]);
-
-    gaussian_blur(img, &mut sm, sigma);
-    gradients(&sm, &mut gx, &mut gy);
+    gaussian_blur_with_tmp(img, &mut ws.sm, &mut ws.tmp, sigma);
+    gradients(&ws.sm, &mut ws.gx, &mut ws.gy);
 
     for i in 0..PM_N {
-        a[i] = gx[i] * gx[i];
-        b[i] = gx[i] * gy[i];
-        c[i] = gy[i] * gy[i];
+        ws.a[i] = ws.gx[i] * ws.gx[i];
+        ws.b[i] = ws.gx[i] * ws.gy[i];
+        ws.c[i] = ws.gy[i] * ws.gy[i];
     }
 
-    let mut ta = Zeroizing::new([0f32; PM_N]);
-    let mut tb = Zeroizing::new([0f32; PM_N]);
-    let mut tc = Zeroizing::new([0f32; PM_N]);
-    gaussian_blur(&a, &mut ta, 1.5 * sigma);
-    gaussian_blur(&b, &mut tb, 1.5 * sigma);
-    gaussian_blur(&c, &mut tc, 1.5 * sigma);
+    gaussian_blur_with_tmp(&ws.a, &mut ws.ta, &mut ws.tmp, 1.5 * sigma);
+    gaussian_blur_with_tmp(&ws.b, &mut ws.tb, &mut ws.tmp, 1.5 * sigma);
+    gaussian_blur_with_tmp(&ws.c, &mut ws.tc, &mut ws.tmp, 1.5 * sigma);
 
     let mut maxr = 0.0f32;
     for i in 0..PM_N {
-        let det = ta[i] * tc[i] - tb[i] * tb[i];
-        let tr = ta[i] + tc[i];
-        resp[i] = det - HARRIS_K * tr * tr;
-        if resp[i] > maxr {
-            maxr = resp[i];
+        let det = ws.ta[i] * ws.tc[i] - ws.tb[i] * ws.tb[i];
+        let tr = ws.ta[i] + ws.tc[i];
+        ws.resp[i] = det - HARRIS_K * tr * tr;
+        if ws.resp[i] > maxr {
+            maxr = ws.resp[i];
         }
     }
     if maxr <= 0.0 {
         return;
     }
     let thresh = RESP_FRAC * maxr;
+    let resp = &ws.resp;
 
     for y in EDGE..PM_H - EDGE {
         'next_x: for x in EDGE..PM_W - EDGE {
@@ -469,7 +515,7 @@ impl OriLut {
 
 fn dominant_orientation(
     mag_img: &[f32; PM_N],
-    ang_img: &[f32; PM_N],
+    ori_bin: &[u8; PM_N],
     cx: f32,
     cy: f32,
     scale: f32,
@@ -497,11 +543,7 @@ fn dominant_orientation(
                 Some(l) if d2 <= ORI_MAX_D2 => l.weights[d2],
                 _ => (-(d2 as f32) / expden).exp(),
             };
-            let mut ang = ang_img[idx];
-            if ang < 0.0 {
-                ang += 2.0 * PI;
-            }
-            let bin = ((ang / (2.0 * PI) * ORI_BINS as f32) as usize).min(ORI_BINS - 1);
+            let bin = ori_bin[idx] as usize;
             hist[bin] += w * mag_img[idx];
         }
     }
@@ -549,13 +591,39 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
     let dx_min = (-radius).max(-xi);
     let dx_max = radius.min(PM_W as i32 - 1 - xi);
     let expden = 2.0 * (0.5 * PS_D as f32).powi(2);
+    let half_span = (PS_D as f32 * 0.5 + 0.5) * cell; // 2.5 * cell
 
     for dy in dy_min..=dy_max {
         let row = (yi + dy) as usize * PM_W;
         let dyf = dy as f32;
         let st_dy = st * dyf;
         let ct_dy = ct * dyf;
-        for dx in dx_min..=dx_max {
+
+        // Analytically narrow dx to the rotated [-2.5*cell, 2.5*cell]^2 square
+        // with +/-1 conservative margin; exact cbx/cby bounds still run below.
+        let mut r_dx_min = dx_min;
+        let mut r_dx_max = dx_max;
+        if ct.abs() > 1e-6 {
+            let t0 = (-half_span - st_dy) / ct;
+            let t1 = (half_span - st_dy) / ct;
+            r_dx_min = r_dx_min.max(t0.min(t1).floor() as i32 - 1);
+            r_dx_max = r_dx_max.min(t0.max(t1).ceil() as i32 + 1);
+        } else if st_dy.abs() >= half_span + 1.0 {
+            continue;
+        }
+        if st.abs() > 1e-6 {
+            let t0 = (-half_span - ct_dy) / (-st);
+            let t1 = (half_span - ct_dy) / (-st);
+            r_dx_min = r_dx_min.max(t0.min(t1).floor() as i32 - 1);
+            r_dx_max = r_dx_max.min(t0.max(t1).ceil() as i32 + 1);
+        } else if ct_dy.abs() >= half_span + 1.0 {
+            continue;
+        }
+        if r_dx_min > r_dx_max {
+            continue;
+        }
+
+        for dx in r_dx_min..=r_dx_max {
             let dxf = dx as f32;
             let rx = (ct * dxf + st_dy) / cell;
             let ry = (-st * dxf + ct_dy) / cell;
@@ -688,26 +756,28 @@ pub fn quality(f: &Frame) -> f32 {
 pub fn extract(f: &Frame) -> Features {
     const SCALES: [f32; 4] = [1.2, 1.6, 2.2, 3.0];
     const CAND_CAP: usize = MAX_KPTS * 8;
+    let mut ws = ExtractScratch::new();
     let mut cand = Zeroizing::new(Vec::with_capacity(CAND_CAP));
     for sigma in SCALES {
-        detect_scale(&f.px, sigma, &mut cand, CAND_CAP);
+        detect_scale(&f.px, sigma, &mut cand, CAND_CAP, &mut ws);
     }
 
     let mut kept = Zeroizing::new([Candidate { x: 0.0, y: 0.0, scale: 0.0, resp: 0.0 }; MAX_KPTS]);
     let nk = spatial_nms(&mut cand[..], &mut kept[..]);
 
-    let mut sm = Zeroizing::new([0f32; PM_N]);
-    let mut gx = Zeroizing::new([0f32; PM_N]);
-    let mut gy = Zeroizing::new([0f32; PM_N]);
-    let mut mag_img = Zeroizing::new([0f32; PM_N]);
-    let mut ang_img = Zeroizing::new([0f32; PM_N]);
-    gaussian_blur(&f.px, &mut sm, 1.0);
-    gradients(&sm, &mut gx, &mut gy);
+    gaussian_blur_with_tmp(&f.px, &mut ws.sm, &mut ws.tmp, 1.0);
+    gradients(&ws.sm, &mut ws.gx, &mut ws.gy);
     for i in 0..PM_N {
-        let gxv = gx[i];
-        let gyv = gy[i];
-        mag_img[i] = (gxv * gxv + gyv * gyv).sqrt();
-        ang_img[i] = gyv.atan2(gxv);
+        let gxv = ws.gx[i];
+        let gyv = ws.gy[i];
+        ws.a[i] = (gxv * gxv + gyv * gyv).sqrt();
+        let ang = gyv.atan2(gxv);
+        ws.b[i] = ang;
+        let mut pos_ang = ang;
+        if pos_ang < 0.0 {
+            pos_ang += 2.0 * PI;
+        }
+        ws.ori_bin[i] = ((pos_ang / (2.0 * PI) * ORI_BINS as f32) as usize).min(ORI_BINS - 1) as u8;
     }
 
     let ori_luts = [
@@ -727,8 +797,8 @@ pub fn extract(f: &Frame) -> Features {
             ori: 0.0,
             desc: [0.0; DESC_DIM],
         };
-        kp.ori = dominant_orientation(&mag_img, &ang_img, kp.x, kp.y, kp.scale, &ori_luts);
-        compute_descriptor(&mag_img, &ang_img, &mut kp);
+        kp.ori = dominant_orientation(&ws.a, &ws.ori_bin, kp.x, kp.y, kp.scale, &ori_luts);
+        compute_descriptor(&ws.a, &ws.b, &mut kp);
         out.kp.push(kp);
     }
     out
@@ -759,6 +829,95 @@ fn desc_dist2_scalar(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_avx2(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum4_avx2(
+    v0: std::arch::x86_64::__m256,
+    v1: std::arch::x86_64::__m256,
+    v2: std::arch::x86_64::__m256,
+    v3: std::arch::x86_64::__m256,
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let t0 = _mm256_hadd_ps(v0, v1);
+    let t1 = _mm256_hadd_ps(v2, v3);
+    let t2 = _mm256_hadd_ps(t0, t1);
+    let lo = _mm256_castps256_ps128(t2);
+    let hi = _mm256_extractf128_ps(t2, 1);
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), _mm_add_ps(lo, hi));
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn dot_4x3_avx2(
+    p0: *const f32,
+    p1: *const f32,
+    p2: *const f32,
+    p3: *const f32,
+    rp0: *const f32,
+    rp1: *const f32,
+    rp2: *const f32,
+) -> [[f32; 4]; 3] {
+    use std::arch::x86_64::*;
+    let mut a00 = _mm256_setzero_ps();
+    let mut a01 = _mm256_setzero_ps();
+    let mut a02 = _mm256_setzero_ps();
+    let mut a10 = _mm256_setzero_ps();
+    let mut a11 = _mm256_setzero_ps();
+    let mut a12 = _mm256_setzero_ps();
+    let mut a20 = _mm256_setzero_ps();
+    let mut a21 = _mm256_setzero_ps();
+    let mut a22 = _mm256_setzero_ps();
+    let mut a30 = _mm256_setzero_ps();
+    let mut a31 = _mm256_setzero_ps();
+    let mut a32 = _mm256_setzero_ps();
+    let mut k = 0usize;
+    while k < DESC_DIM {
+        let r0 = _mm256_loadu_ps(rp0.add(k));
+        let r1 = _mm256_loadu_ps(rp1.add(k));
+        let r2 = _mm256_loadu_ps(rp2.add(k));
+        let pv0 = _mm256_loadu_ps(p0.add(k));
+        a00 = _mm256_fmadd_ps(pv0, r0, a00);
+        a01 = _mm256_fmadd_ps(pv0, r1, a01);
+        a02 = _mm256_fmadd_ps(pv0, r2, a02);
+        let pv1 = _mm256_loadu_ps(p1.add(k));
+        a10 = _mm256_fmadd_ps(pv1, r0, a10);
+        a11 = _mm256_fmadd_ps(pv1, r1, a11);
+        a12 = _mm256_fmadd_ps(pv1, r2, a12);
+        let pv2 = _mm256_loadu_ps(p2.add(k));
+        a20 = _mm256_fmadd_ps(pv2, r0, a20);
+        a21 = _mm256_fmadd_ps(pv2, r1, a21);
+        a22 = _mm256_fmadd_ps(pv2, r2, a22);
+        let pv3 = _mm256_loadu_ps(p3.add(k));
+        a30 = _mm256_fmadd_ps(pv3, r0, a30);
+        a31 = _mm256_fmadd_ps(pv3, r1, a31);
+        a32 = _mm256_fmadd_ps(pv3, r2, a32);
+        k += 8;
+    }
+    [
+        hsum4_avx2(a00, a10, a20, a30),
+        hsum4_avx2(a01, a11, a21, a31),
+        hsum4_avx2(a02, a12, a22, a32),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn compute_nn_avx2(
     probe: &[Keypoint],
     reference: &[Keypoint],
@@ -770,29 +929,94 @@ unsafe fn compute_nn_avx2(
     use std::arch::x86_64::*;
 
     #[inline(always)]
-    unsafe fn hsum256(v: __m256) -> f32 {
-        let hi = _mm256_extractf128_ps(v, 1);
-        let lo = _mm256_castps256_ps128(v);
-        let sum128 = _mm_add_ps(lo, hi);
-        let shuf = _mm_movehdup_ps(sum128);
-        let sums = _mm_add_ps(sum128, shuf);
-        let shuf2 = _mm_movehl_ps(shuf, sums);
-        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    unsafe fn norm2_avx2(desc: &[f32; DESC_DIM]) -> f32 {
+        let ptr = desc.as_ptr();
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < DESC_DIM {
+            let v0 = _mm256_loadu_ps(ptr.add(k));
+            let v1 = _mm256_loadu_ps(ptr.add(k + 8));
+            a0 = _mm256_fmadd_ps(v0, v0, a0);
+            a1 = _mm256_fmadd_ps(v1, v1, a1);
+            k += 16;
+        }
+        hsum256_avx2(_mm256_add_ps(a0, a1))
     }
 
     let pn = probe.len();
     let rn = reference.len();
+    let mut p_norm2 = Zeroizing::new(vec![0.0f32; pn]);
+    let mut r_norm2 = Zeroizing::new(vec![0.0f32; rn]);
+    for (dst, kp) in p_norm2.iter_mut().zip(probe.iter()) {
+        let n2 = norm2_avx2(&kp.desc);
+        if !n2.is_finite() || n2 > 1e6 {
+            compute_nn_scalar(probe, reference, ref_nn, ref_best, ref_second, probe_nn);
+            return;
+        }
+        *dst = n2;
+    }
+    for (dst, kp) in r_norm2.iter_mut().zip(reference.iter()) {
+        let n2 = norm2_avx2(&kp.desc);
+        if !n2.is_finite() || n2 > 1e6 {
+            compute_nn_scalar(probe, reference, ref_nn, ref_best, ref_second, probe_nn);
+            return;
+        }
+        *dst = n2;
+    }
+
     let mut i = 0usize;
     while i + 4 <= pn {
         let p0 = probe[i].desc.as_ptr();
         let p1 = probe[i + 1].desc.as_ptr();
         let p2 = probe[i + 2].desc.as_ptr();
         let p3 = probe[i + 3].desc.as_ptr();
+        let pn4 = [p_norm2[i], p_norm2[i + 1], p_norm2[i + 2], p_norm2[i + 3]];
         let mut best = [f32::MAX; 4];
         let mut second = [f32::MAX; 4];
         let mut bj = [0usize; 4];
 
-        for j in 0..rn {
+        let mut j = 0usize;
+        while j + 3 <= rn {
+            let dots_cols = dot_4x3_avx2(
+                p0,
+                p1,
+                p2,
+                p3,
+                reference[j].desc.as_ptr(),
+                reference[j + 1].desc.as_ptr(),
+                reference[j + 2].desc.as_ptr(),
+            );
+            for (c, dots) in dots_cols.iter().enumerate() {
+                let jj = j + c;
+                let rn_c = r_norm2[jj];
+                let mut rb = ref_best[jj];
+                let mut rs = ref_second[jj];
+                let mut rnn = ref_nn[jj];
+                for t in 0..4 {
+                    let d = (pn4[t] + rn_c - 2.0 * dots[t]).max(0.0);
+                    if d < rb {
+                        rs = rb;
+                        rb = d;
+                        rnn = i + t;
+                    } else if d < rs {
+                        rs = d;
+                    }
+                    if d < best[t] {
+                        second[t] = best[t];
+                        best[t] = d;
+                        bj[t] = jj;
+                    } else if d < second[t] {
+                        second[t] = d;
+                    }
+                }
+                ref_best[jj] = rb;
+                ref_second[jj] = rs;
+                ref_nn[jj] = rnn;
+            }
+            j += 3;
+        }
+        while j < rn {
             let r = reference[j].desc.as_ptr();
             let mut a0 = _mm256_setzero_ps();
             let mut a1 = _mm256_setzero_ps();
@@ -801,22 +1025,19 @@ unsafe fn compute_nn_avx2(
             let mut k = 0usize;
             while k < DESC_DIM {
                 let rv = _mm256_loadu_ps(r.add(k));
-                let d0 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k)), rv);
-                let d1 = _mm256_sub_ps(_mm256_loadu_ps(p1.add(k)), rv);
-                let d2 = _mm256_sub_ps(_mm256_loadu_ps(p2.add(k)), rv);
-                let d3 = _mm256_sub_ps(_mm256_loadu_ps(p3.add(k)), rv);
-                a0 = _mm256_fmadd_ps(d0, d0, a0);
-                a1 = _mm256_fmadd_ps(d1, d1, a1);
-                a2 = _mm256_fmadd_ps(d2, d2, a2);
-                a3 = _mm256_fmadd_ps(d3, d3, a3);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(k)), rv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(k)), rv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(k)), rv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(k)), rv, a3);
                 k += 8;
             }
-            let dists = [hsum256(a0), hsum256(a1), hsum256(a2), hsum256(a3)];
+            let dots = hsum4_avx2(a0, a1, a2, a3);
+            let rn_j = r_norm2[j];
             let mut rb = ref_best[j];
             let mut rs = ref_second[j];
             let mut rnn = ref_nn[j];
             for t in 0..4 {
-                let d = dists[t];
+                let d = (pn4[t] + rn_j - 2.0 * dots[t]).max(0.0);
                 if d < rb {
                     rs = rb;
                     rb = d;
@@ -835,6 +1056,7 @@ unsafe fn compute_nn_avx2(
             ref_best[j] = rb;
             ref_second[j] = rs;
             ref_nn[j] = rnn;
+            j += 1;
         }
         for t in 0..4 {
             probe_nn.push(ProbeNn { bj: bj[t], best: best[t], second: second[t] });
@@ -843,6 +1065,7 @@ unsafe fn compute_nn_avx2(
     }
     while i < pn {
         let p0 = probe[i].desc.as_ptr();
+        let pn_i = p_norm2[i];
         let mut best = f32::MAX;
         let mut second = f32::MAX;
         let mut bj = 0usize;
@@ -852,13 +1075,15 @@ unsafe fn compute_nn_avx2(
             let mut a1 = _mm256_setzero_ps();
             let mut k = 0usize;
             while k < DESC_DIM {
-                let d0 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k)), _mm256_loadu_ps(r.add(k)));
-                let d1 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(k + 8)), _mm256_loadu_ps(r.add(k + 8)));
-                a0 = _mm256_fmadd_ps(d0, d0, a0);
-                a1 = _mm256_fmadd_ps(d1, d1, a1);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(k)), _mm256_loadu_ps(r.add(k)), a0);
+                a1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(p0.add(k + 8)),
+                    _mm256_loadu_ps(r.add(k + 8)),
+                    a1,
+                );
                 k += 16;
             }
-            let d = hsum256(_mm256_add_ps(a0, a1));
+            let d = (pn_i + r_norm2[j] - 2.0 * hsum256_avx2(_mm256_add_ps(a0, a1))).max(0.0);
             if d < ref_best[j] {
                 ref_second[j] = ref_best[j];
                 ref_best[j] = d;
@@ -1506,44 +1731,66 @@ mod matching_tests {
         {
             return;
         }
-        let mut probe = grid(0.0, 0.0, 0);
-        let mut reference = grid(3.0, -2.0, 0);
-        // Exercise both 4-wide main loop and non-multiple-of-4 tail (13 vs 15).
-        probe.kp.truncate(13);
-        reference.kp.truncate(15);
-        for (idx, kp) in reference.kp.iter_mut().enumerate() {
-            kp.desc[(idx * 7 + 3) % DESC_DIM] += 0.15;
+        for (pn_len, rn_len) in [(13, 13), (14, 14), (15, 15), (16, 11), (3, 2)] {
+            let mut probe = grid(0.0, 0.0, 0);
+            let mut reference = grid(3.0, -2.0, 0);
+            probe.kp.truncate(pn_len);
+            reference.kp.truncate(rn_len);
+            for (idx, kp) in reference.kp.iter_mut().enumerate() {
+                kp.desc[(idx * 7 + 3) % DESC_DIM] += 0.15;
+            }
+
+            let rn = reference.kp.len();
+            let (mut r_nn_s, mut r_b_s, mut r_s_s, mut p_nn_s) = (
+                vec![0usize; rn],
+                vec![f32::MAX; rn],
+                vec![f32::MAX; rn],
+                Vec::new(),
+            );
+            compute_nn_scalar(
+                &probe.kp,
+                &reference.kp,
+                &mut r_nn_s,
+                &mut r_b_s,
+                &mut r_s_s,
+                &mut p_nn_s,
+            );
+
+            let (mut r_nn_a, mut r_b_a, mut r_s_a, mut p_nn_a) = (
+                vec![0usize; rn],
+                vec![f32::MAX; rn],
+                vec![f32::MAX; rn],
+                Vec::new(),
+            );
+            unsafe {
+                compute_nn_avx2(
+                    &probe.kp,
+                    &reference.kp,
+                    &mut r_nn_a,
+                    &mut r_b_a,
+                    &mut r_s_a,
+                    &mut p_nn_a,
+                );
+            }
+
+            assert_eq!(r_nn_s, r_nn_a, "pn={pn_len} rn={rn_len}");
+            assert_eq!(p_nn_s.len(), p_nn_a.len());
+            for j in 0..rn {
+                assert!((r_b_s[j] - r_b_a[j]).abs() < 1e-5);
+                assert!((r_s_s[j] - r_s_a[j]).abs() < 1e-5);
+            }
+            for i in 0..p_nn_s.len() {
+                assert_eq!(p_nn_s[i].bj, p_nn_a[i].bj);
+                assert!((p_nn_s[i].best - p_nn_a[i].best).abs() < 1e-5);
+                assert!((p_nn_s[i].second - p_nn_a[i].second).abs() < 1e-5);
+            }
         }
 
-        let rn = reference.kp.len();
-        let (mut r_nn_s, mut r_b_s, mut r_s_s, mut p_nn_s) = (
-            vec![0usize; rn],
-            vec![f32::MAX; rn],
-            vec![f32::MAX; rn],
-            Vec::new(),
-        );
-        compute_nn_scalar(&probe.kp, &reference.kp, &mut r_nn_s, &mut r_b_s, &mut r_s_s, &mut p_nn_s);
-
-        let (mut r_nn_a, mut r_b_a, mut r_s_a, mut p_nn_a) = (
-            vec![0usize; rn],
-            vec![f32::MAX; rn],
-            vec![f32::MAX; rn],
-            Vec::new(),
-        );
-        unsafe {
-            compute_nn_avx2(&probe.kp, &reference.kp, &mut r_nn_a, &mut r_b_a, &mut r_s_a, &mut p_nn_a);
+        // Extreme non-unit descriptors must cleanly fall back without overflow.
+        let mut extreme = grid(0.0, 0.0, 0);
+        for kp in &mut extreme.kp {
+            kp.desc = [f32::MAX; DESC_DIM];
         }
-
-        assert_eq!(r_nn_s, r_nn_a);
-        assert_eq!(p_nn_s.len(), p_nn_a.len());
-        for j in 0..rn {
-            assert!((r_b_s[j] - r_b_a[j]).abs() < 1e-5);
-            assert!((r_s_s[j] - r_s_a[j]).abs() < 1e-5);
-        }
-        for i in 0..p_nn_s.len() {
-            assert_eq!(p_nn_s[i].bj, p_nn_a[i].bj);
-            assert!((p_nn_s[i].best - p_nn_a[i].best).abs() < 1e-5);
-            assert!((p_nn_s[i].second - p_nn_a[i].second).abs() < 1e-5);
-        }
+        assert_eq!(match_features(&grid(0.0, 0.0, 0), &extreme), 0);
     }
 }
