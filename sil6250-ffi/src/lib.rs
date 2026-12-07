@@ -6,6 +6,7 @@ use std::ptr;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+use sil6250::secret::SecretBox;
 use sil6250::sift::{match_features, MAX_KPTS};
 use sil6250::{Engine, Features, Frame, PskMode, IMG_SIZE};
 
@@ -127,10 +128,12 @@ unsafe extern "C" fn sil6250_engine_capture(
         if engine.is_null() || raw.is_null() || raw_len != IMG_SIZE {
             return -1;
         }
-        match (*engine).capture_frame(timeout_ms) {
-            Ok(frame) => {
-                let frame = Zeroizing::new(frame);
-                ptr::copy_nonoverlapping(frame.as_ptr(), raw, IMG_SIZE);
+        let Ok(mut stage) = SecretBox::<[u8; IMG_SIZE]>::zeroed_bytes() else {
+            return -1;
+        };
+        match (*engine).capture_frame_into(&mut stage, timeout_ms) {
+            Ok(()) => {
+                ptr::copy_nonoverlapping(stage.as_ptr(), raw, IMG_SIZE);
                 1
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => 0,

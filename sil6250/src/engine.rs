@@ -130,9 +130,18 @@ impl KeyPlan {
         KeyPlan { name: PSK_KEYS[idx].name, key: PSK_KEYS[idx].key, blob: None }
     }
 
-    fn provision() -> io::Result<Self> {
-        let (key, blob) = psk::random_blob()?;
-        Ok(KeyPlan { name: "provision", key, blob: Some(blob) })
+    fn provision_secret() -> io::Result<SecretBox<Self>> {
+        // Allocate isolated MADV_DONTDUMP+mlock pages first with zero bytes,
+        // then populate key and cmd 0x27 blob directly inside those pages so
+        // ephemeral key material never touches the normal stack.
+        let mut plan = SecretBox::new(KeyPlan {
+            name: "provision",
+            key: [0u8; psk::PSK_LEN],
+            blob: Some([0u8; psk::PSK_BLOB_LEN]),
+        })?;
+        let KeyPlan { key, blob, .. } = &mut *plan;
+        psk::fill_random_blob(key, blob.as_mut().expect("provision blob missing"))?;
+        Ok(plan)
     }
 
     fn replay() -> Self {
@@ -544,8 +553,8 @@ fn send_psk(
     att: &mut HandshakeAttempt,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
-    let (be32, payload) = psk::set_psk_args(blob);
-    let payload = Zeroizing::new(payload);
+    let mut payload = SecretBox::<[u8; psk::SET_PSK_PAYLOAD]>::zeroed_bytes()?;
+    let be32 = psk::fill_set_psk_args(blob, &mut payload);
     let mut rx = Zeroizing::new([0u8; 64]);
     let ack_ms = bounded_timeout(deadline, SET_PSK_ACK_MS)?;
     // Keep the obfuscated PSK frame wiped across both the initial transfer and
@@ -1125,14 +1134,14 @@ impl Engine {
         let result = match self.psk_mode {
             PskMode::Legacy => self.legacy_handshake(deadline),
             PskMode::Provision => {
-                let plan = SecretBox::new(KeyPlan::provision()?)?;
+                let plan = KeyPlan::provision_secret()?;
                 self.session_handshake(&plan, deadline)
             }
             PskMode::Replay => self.session_handshake(&KeyPlan::replay(), deadline),
             PskMode::Auto => {
                 if !self.provision_refused {
                     // An RNG failure must not cost us the legacy attempt either.
-                    let provisioned = match KeyPlan::provision().and_then(SecretBox::new) {
+                    let provisioned = match KeyPlan::provision_secret() {
                         Ok(plan) => self.session_handshake(&plan, deadline),
                         Err(e) => Err(e),
                     };
@@ -1259,26 +1268,27 @@ impl Engine {
         Ok(())
     }
 
-    /// Capture one raw 5120-byte image frame.
+    /// Capture one raw 5120-byte image frame directly into `img`.
     ///
     /// Waits up to `finger_ms` for a finger, lazily (re)establishes the TLS
-    /// session, and retries on a desynced GCM stream.
-    pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
-        let mut img = Zeroizing::new([0u8; IMG_SIZE]);
+    /// session, and retries on a desynced GCM stream without staging an extra
+    /// return-value copy on the stack.
+    pub fn capture_frame_into(&mut self, img: &mut [u8; IMG_SIZE], finger_ms: u32) -> io::Result<()> {
         for attempt in 0..CAPTURE_ATTEMPTS {
             self.shared_mut().dev.check_control()?;
             self.session_ensure()?;
             let fm = if attempt == 0 { finger_ms } else { 3000 };
-            match self.capture_through_session(&mut img, fm) {
+            match self.capture_through_session(img, fm) {
                 Ok(()) => {
                     self.shared_mut().dev.check_control()?;
-                    return Ok(*img);
+                    return Ok(());
                 }
                 Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) && attempt == 0 => {
                     self.shared_mut().dev.check_control()?;
                     return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
                 }
                 Err(e) => {
+                    img.zeroize();
                     self.session_drop();
                     self.shared_mut().dev.check_control()?;
                     if self.shared_mut().verbose {
@@ -1293,6 +1303,16 @@ impl Engine {
             }
         }
         Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))
+    }
+
+    /// Capture one raw 5120-byte image frame.
+    ///
+    /// Waits up to `finger_ms` for a finger, lazily (re)establishes the TLS
+    /// session, and retries on a desynced GCM stream.
+    pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
+        let mut img = Zeroizing::new([0u8; IMG_SIZE]);
+        self.capture_frame_into(&mut img, finger_ms)?;
+        Ok(*img)
     }
 
     /// Wait for the finger to lift (returns `true`) or for `timeout_ms` to elapse.

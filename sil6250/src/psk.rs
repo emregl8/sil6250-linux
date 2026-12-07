@@ -16,6 +16,7 @@ use std::io;
 use zeroize::Zeroizing;
 
 use crate::proto::{parse_rx_response, PETAIT_CMD_KEY_ID, PETAIT_CMD_SET_PSK};
+use crate::secret::SecretBox;
 
 pub const PSK_LEN: usize = 32;
 pub const PSK_SALT_LEN: usize = 8;
@@ -34,7 +35,7 @@ const KEY_OFF: usize = 0x40;
 pub const SET_PSK_DIR: u8 = 0x00;
 pub const SET_PSK_WIDTH: u8 = PSK_BLOB_LEN as u8;
 pub const SET_PSK_OUTER: u8 = 0x8f;
-const SET_PSK_PAYLOAD: usize = PSK_BLOB_LEN - 1 + 4;
+pub const SET_PSK_PAYLOAD: usize = PSK_BLOB_LEN - 1 + 4;
 
 const OP_ACK: u8 = 0x06;
 const ACK_OK: u8 = 0xaa;
@@ -89,15 +90,32 @@ pub fn unwrap(blob: &[u8; PSK_BLOB_LEN]) -> ([u8; PSK_SALT_LEN], [u8; PSK_LEN]) 
     (salt, key)
 }
 
+/// Write a fresh OpenSSL CSPRNG key and its wrapped cmd 0x27 blob directly
+/// into caller-owned buffers (e.g. `SecretBox` pages) without staging key
+/// material on the stack.
+pub fn fill_random_blob(
+    key: &mut [u8; PSK_LEN],
+    blob: &mut [u8; PSK_BLOB_LEN],
+) -> io::Result<()> {
+    let mut salt = SecretBox::<[u8; PSK_SALT_LEN]>::zeroed_bytes()?;
+    for buf in [&mut key[..], &mut salt[..], &mut blob[..]] {
+        openssl::rand::rand_bytes(buf).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    }
+    for i in 0..PSK_SALT_LEN {
+        blob[1 + 2 * i] = salt[i] ^ SALT_XOR;
+    }
+    for i in 0..PSK_LEN {
+        blob[KEY_OFF + i] = key[i] ^ salt[i % PSK_SALT_LEN] ^ KEY_XOR;
+    }
+    Ok(())
+}
+
 /// Fresh random key in a fresh random blob (OpenSSL CSPRNG).
 pub fn random_blob() -> io::Result<([u8; PSK_LEN], [u8; PSK_BLOB_LEN])> {
     let mut key = Zeroizing::new([0u8; PSK_LEN]);
-    let mut salt = Zeroizing::new([0u8; PSK_SALT_LEN]);
-    let mut filler = Zeroizing::new([0u8; PSK_BLOB_LEN]);
-    for buf in [&mut key[..], &mut salt[..], &mut filler[..]] {
-        openssl::rand::rand_bytes(buf).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    }
-    Ok((*key, wrap(&salt, &key, *filler)))
+    let mut blob = Zeroizing::new([0u8; PSK_BLOB_LEN]);
+    fill_random_blob(&mut key, &mut blob)?;
+    Ok((*key, *blob))
 }
 
 /// `SHA384(key)`: what a keyed sensor reports as its key id.
@@ -121,11 +139,22 @@ pub fn key_id_data(key: &[u8; PSK_LEN]) -> [u8; KEY_ID_LEN] {
     out
 }
 
+/// Populate `payload` in place for cmd 0x27 framing and return the `be32`
+/// field without returning the payload array by value on the stack.
+pub fn fill_set_psk_args(
+    blob: &[u8; PSK_BLOB_LEN],
+    payload: &mut [u8; SET_PSK_PAYLOAD],
+) -> u32 {
+    payload.fill(0);
+    payload[..PSK_BLOB_LEN - 1].copy_from_slice(&blob[1..]);
+    blob[0] as u32
+}
+
 /// `(be32, payload)` arguments that make `xfer_raw` emit the cmd 0x27 frame.
 pub fn set_psk_args(blob: &[u8; PSK_BLOB_LEN]) -> (u32, [u8; SET_PSK_PAYLOAD]) {
     let mut payload = [0u8; SET_PSK_PAYLOAD];
-    payload[..PSK_BLOB_LEN - 1].copy_from_slice(&blob[1..]);
-    (blob[0] as u32, payload)
+    let be32 = fill_set_psk_args(blob, &mut payload);
+    (be32, payload)
 }
 
 /// True if a raw mailbox read is the sensor's "key accepted" answer to 0x27.
@@ -268,6 +297,15 @@ mod tests {
         assert_eq!(unwrap(&blob2).1, key2);
         assert_ne!(key, key2);
         assert_ne!(blob, blob2);
+
+        let mut sec_key = SecretBox::<[u8; PSK_LEN]>::zeroed_bytes().unwrap();
+        let mut sec_blob = SecretBox::<[u8; PSK_BLOB_LEN]>::zeroed_bytes().unwrap();
+        fill_random_blob(&mut sec_key, &mut sec_blob).unwrap();
+        assert_eq!(unwrap(&sec_blob).1, *sec_key);
+
+        let mut sec_payload = SecretBox::<[u8; SET_PSK_PAYLOAD]>::zeroed_bytes().unwrap();
+        let be32 = fill_set_psk_args(&WINDOWS_BLOB, &mut sec_payload);
+        assert_eq!((be32, *sec_payload), set_psk_args(&WINDOWS_BLOB));
     }
 
     #[test]

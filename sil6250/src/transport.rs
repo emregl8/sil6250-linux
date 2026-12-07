@@ -15,6 +15,7 @@ use crate::proto::{
     build_frame, build_frame_ex, parse_frame, parse_rx_response, PETAIT_CMD_SET_PSK,
     PETAIT_OUTER_TYPE_STD,
 };
+use crate::secret::SecretBox;
 
 // ---- ioctl definitions (sil6250_uapi.h) ------------------------------------
 
@@ -403,7 +404,7 @@ impl PetaicDev {
             return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
         }
 
-        let mut tx = Zeroizing::new([0u8; PETAIC_TX_BUF_SIZE]);
+        let mut tx = SecretBox::<[u8; PETAIC_TX_BUF_SIZE]>::zeroed_bytes()?;
         let frame_len = if !read_only {
             self.seq = self.seq.wrapping_add(1);
             let seq = self.seq;
