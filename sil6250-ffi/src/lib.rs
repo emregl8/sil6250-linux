@@ -207,6 +207,16 @@ pub mod fuzzing {
     pub fn gallery(data: &[u8]) {
         let handle = unsafe { super::sil6250_gallery_new(data.as_ptr(), data.len()) };
         assert_eq!(!handle.is_null(), super::parse_gallery(data).is_some());
+        if !handle.is_null() {
+            let raw = [0x5au8; super::IMG_SIZE];
+            let probe = unsafe { super::sil6250_probe_new(raw.as_ptr(), raw.len()) };
+            assert!(!probe.is_null());
+            let score = unsafe { super::sil6250_probe_score(probe, handle) };
+            let matched = unsafe { super::sil6250_probe_matches(probe, handle, 5) };
+            assert!((0..=super::MAX_KPTS as i32).contains(&score));
+            assert_eq!(matched, i32::from(score >= 5));
+            unsafe { super::sil6250_probe_free(probe) };
+        }
         unsafe { super::sil6250_gallery_free(handle) };
         if let Some(gallery) = super::parse_gallery(data) {
             assert!(!gallery.is_empty() && gallery.len() <= super::MAX_FEATURES);

@@ -16,4 +16,15 @@ fuzz_target!(|data: &[u8]| {
     let decoded = Features::deserialize(&features.serialize()).unwrap();
     let score = match_features(&features, &decoded);
     assert!((0..=200).contains(&score));
+
+    let mut shifted = [0; IMG_SIZE];
+    for (i, pixel) in shifted.iter_mut().enumerate() {
+        *pixel = raw[(i + 67) % IMG_SIZE];
+    }
+    let frame2 = Frame::from_raw(&shifted);
+    let ncc = frame.ncc_vs(&frame2, 14, 1200);
+    assert!(ncc.is_finite() && (-1.0..=1.0).contains(&ncc));
+    let features2 = Features::extract(&frame2);
+    let cross = match_features(&features, &features2);
+    assert!((0..=200).contains(&cross));
 });
