@@ -98,14 +98,22 @@ class PackageTests(unittest.TestCase):
         dropin = unpacked / 'usr/lib/systemd/system/fprintd.service.d/60-sil6250.conf'
         dropin_text = dropin.read_text()
         for line in [
+            'NoNewPrivileges=yes',
+            'MemoryDenyWriteExecute=yes',
             'DevicePolicy=closed',
             'DeviceAllow=/dev/sil6250 rw',
             'CapabilityBoundingSet=',
             'AmbientCapabilities=',
+            'ProtectKernelTunables=yes',
+            'ProtectKernelModules=yes',
+            'ProtectKernelLogs=yes',
+            'ProtectControlGroups=yes',
+            'ProtectClock=yes',
             'ProtectProc=invisible',
             'ProcSubset=pid',
             'ProtectHostname=yes',
             'RestrictNamespaces=yes',
+            'RestrictRealtime=yes',
             'RestrictSUIDSGID=yes',
             'LockPersonality=yes',
             'SystemCallArchitectures=native',

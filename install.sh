@@ -45,14 +45,22 @@ stage_userspace() (
 [Service]
 Environment=LD_LIBRARY_PATH=$library_dir
 Environment=SIL6250_PSK_MODE=provision
+NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sil6250 rw
 CapabilityBoundingSet=
 AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
 ProtectProc=invisible
 ProcSubset=pid
 ProtectHostname=yes
 RestrictNamespaces=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
