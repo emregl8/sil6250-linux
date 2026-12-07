@@ -21,6 +21,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/irq.h>
 #include <linux/limits.h>
 #include <linux/miscdevice.h>
@@ -41,6 +42,7 @@
 #define SIL6250_WAIT_DEFAULT_MS	500
 #define SIL6250_WAIT_MAX_MS	30000
 #define SIL6250_WINDOW_MAX	(64 * 1024)
+#define SIL6250_TX_CLEAR_LEN	0x200
 #define SIL6250_MMAP_CLEAR_FLAGS VM_MAYEXEC
 #define SIL6250_MMAP_SET_FLAGS	(VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP)
 
@@ -231,6 +233,24 @@ static void sil6250_quiesce_gpios(struct sil6250 *s)
 	mutex_unlock(&s->gpio_lock);
 }
 
+/*
+ * Wipe the TX mailbox prefix (+0x000..+0x200) using qword writes without
+ * strobing write-done so an unexpected process kill or suspend cannot leave
+ * a provisioned PSK frame resident in EC TX SRAM. Never writes into the RX
+ * region (+0x200+).
+ */
+static void sil6250_clear_tx_window(struct sil6250 *s)
+{
+	resource_size_t clear_len, off;
+
+	if (!s->window || !s->window_size)
+		return;
+	clear_len = min_t(resource_size_t, s->window_size, SIL6250_TX_CLEAR_LEN) & ~7ULL;
+	for (off = 0; off < clear_len; off += 8)
+		writeq(0, s->window + off);
+	wmb();
+}
+
 static void sil6250_mask_irq(struct sil6250 *s)
 {
 	if (s->irq <= 0)
@@ -342,6 +362,7 @@ static int sil6250_release(struct inode *inode, struct file *file)
 		mutex_lock(&s->lifecycle_lock);
 		if (s->open_count == 0 && !s->removing) {
 			sil6250_mask_irq(s);
+			sil6250_clear_tx_window(s);
 			sil6250_quiesce_gpios(s);
 		}
 		mutex_unlock(&s->lifecycle_lock);
@@ -453,6 +474,9 @@ static int sil6250_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct sil6250 *s = sil6250_from_file(file);
 	int rc;
+
+	if (!(file->f_mode & FMODE_WRITE))
+		return -EPERM;
 
 	rc = sil6250_validate_mmap_vma(s, vma, NULL);
 	if (rc)
@@ -575,6 +599,7 @@ static void sil6250_remove(struct platform_device *pdev)
 	wait_event(s->users_wait, atomic_read(&s->users) == 0);
 	mutex_lock(&s->lifecycle_lock);
 	mutex_unlock(&s->lifecycle_lock);
+	sil6250_clear_tx_window(s);
 	sil6250_quiesce_gpios(s);
 }
 
@@ -585,6 +610,7 @@ static int sil6250_pm_suspend(struct device *dev)
 	mutex_lock(&s->irq_lock);
 	if (!READ_ONCE(s->removing)) {
 		sil6250_mask_irq(s);
+		sil6250_clear_tx_window(s);
 		sil6250_quiesce_gpios(s);
 	}
 	mutex_unlock(&s->irq_lock);

@@ -8,6 +8,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
 #include <linux/irq_work.h>
@@ -427,7 +428,19 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 	}
 	file->private_data = s;
 
+	/* Read-only fds must not map the MMIO mailbox window. */
+	file->f_mode = FMODE_READ;
+	vma->vm_start = 0;
+	vma->vm_end = PAGE_SIZE;
+	vma->vm_pgoff = 0;
+	pm_vma_set_flags(vma, VM_SHARED | VM_READ);
+	if (sil6250_mmap(file, vma) != -EPERM) {
+		ret = -EPROTO;
+		goto out;
+	}
+
 	/* Private (non-shared) MMIO mapping must be rejected with -EINVAL. */
+	file->f_mode = FMODE_READ | FMODE_WRITE;
 	vma->vm_start = 0;
 	vma->vm_end = PAGE_SIZE;
 	vma->vm_pgoff = 0;
@@ -511,6 +524,101 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 out:
 	kfree(vma);
 	kfree(file);
+	return ret;
+}
+
+static int pm_test_tx_window_wipe(struct platform_device *pdev,
+				  struct sil6250 *s,
+				  struct pm_test_irq *irq_state)
+{
+	struct file *files;
+	u8 *buf;
+	size_t i;
+	int ret = 0;
+
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	files = kcalloc(2, sizeof(*files), GFP_KERNEL);
+	if (!buf || !files) {
+		kfree(files);
+		kfree(buf);
+		return -ENOMEM;
+	}
+	memset(buf, 0xaa, PAGE_SIZE);
+	s->window = (__force void __iomem *)buf;
+	files[0].private_data = &s->misc;
+	files[1].private_data = &s->misc;
+
+	ret = sil6250_open(NULL, &files[0]);
+	if (ret)
+		goto out;
+	ret = sil6250_open(NULL, &files[1]);
+	if (ret) {
+		sil6250_release(NULL, &files[0]);
+		goto out;
+	}
+
+	/* First close (2 -> 1) must NOT wipe the active peer's TX buffer. */
+	sil6250_release(NULL, &files[0]);
+	if (buf[0] != 0xaa || buf[SIL6250_TX_CLEAR_LEN - 1] != 0xaa) {
+		sil6250_release(NULL, &files[1]);
+		ret = -EPROTO;
+		goto out;
+	}
+
+	/* Last close (1 -> 0) MUST zero TX (+0x000..+0x200) and leave RX untouched. */
+	sil6250_release(NULL, &files[1]);
+	for (i = 0; i < SIL6250_TX_CLEAR_LEN; i++) {
+		if (buf[i] != 0) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+	for (i = SIL6250_TX_CLEAR_LEN; i < PAGE_SIZE; i++) {
+		if (buf[i] != 0xaa) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+
+	/* Suspend MUST also wipe TX (+0x000..+0x200) and leave RX untouched. */
+	memset(buf, 0x55, PAGE_SIZE);
+	ret = sil6250_pm_suspend(&pdev->dev);
+	if (ret)
+		goto out;
+	atomic_set(&irq_state->pending, 0);
+	for (i = 0; i < SIL6250_TX_CLEAR_LEN; i++) {
+		if (buf[i] != 0) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+	for (i = SIL6250_TX_CLEAR_LEN; i < PAGE_SIZE; i++) {
+		if (buf[i] != 0x55) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+
+	/* Direct TX window clear (as invoked on remove) wipes TX only. */
+	memset(buf, 0x33, PAGE_SIZE);
+	sil6250_clear_tx_window(s);
+	for (i = 0; i < SIL6250_TX_CLEAR_LEN; i++) {
+		if (buf[i] != 0) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+	for (i = SIL6250_TX_CLEAR_LEN; i < PAGE_SIZE; i++) {
+		if (buf[i] != 0x33) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+
+out:
+	s->window = NULL;
+	kfree(files);
+	kfree(buf);
 	return ret;
 }
 
@@ -601,8 +709,13 @@ static int __init pm_test_init(void)
 		pr_err("sil6250_pm_test: mmap_hardening failed: %d\n", ret);
 		goto out;
 	}
+	ret = pm_test_tx_window_wipe(pdev, s, &irq_state);
+	if (ret) {
+		pr_err("sil6250_pm_test: tx_window_wipe failed: %d\n", ret);
+		goto out;
+	}
 
-	pr_info("sil6250_pm_test: passed suspend, release, concurrent close, signal wait, irq depth, and mmap checks\n");
+	pr_info("sil6250_pm_test: passed suspend, release, concurrent close, signal wait, irq depth, mmap, and tx wipe checks\n");
 
 out:
 	WRITE_ONCE(active_gpio_log, NULL);
