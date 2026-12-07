@@ -35,7 +35,12 @@ fn hexdump(p: &[u8]) {
 }
 
 fn hex(p: &[u8]) -> String {
-    p.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(p.len() * 2);
+    for &b in p {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn raw(label: &str, resp: &Option<Vec<u8>>) {

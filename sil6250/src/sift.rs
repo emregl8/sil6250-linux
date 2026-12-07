@@ -1200,13 +1200,13 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
     let mut clique: Zeroizing<Vec<usize>> = Zeroizing::new(Vec::with_capacity(m));
     let mut best_inliers = 0i32;
     for &s in order.iter() {
-        if deg[s] + 1 <= best_inliers {
+        if deg[s] < best_inliers {
             break;
         }
         clique.clear();
         clique.push(s);
         for &k in order.iter() {
-            if deg[k] + 1 <= best_inliers {
+            if deg[k] < best_inliers {
                 break;
             }
             if k == s {

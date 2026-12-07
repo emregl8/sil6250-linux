@@ -501,7 +501,12 @@ fn bio_send(
 // ---- handshake prelude -----------------------------------------------------
 
 fn hex(p: &[u8]) -> String {
-    p.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(p.len() * 2);
+    for &b in p {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 // Length of a raw mailbox response carrying `data_len` bytes: 7-byte head,

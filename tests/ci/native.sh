@@ -17,6 +17,7 @@ logged() { local name=$1; shift; "$@" 2>&1 | tee "$logs/$name.log"; }
 logged rust-debug cargo test --workspace --all-targets --locked
 logged rust-release cargo test --workspace --all-targets --locked --release
 logged clippy cargo clippy -p sil6250-ffi --all-targets --no-deps -- -D warnings
+logged clippy-core cargo clippy -p sil6250 --all-targets --no-deps -- -D clippy::correctness -D clippy::suspicious -D clippy::perf
 logged installer python3 tests/test_install.py
 logged kernel-installer python3 tests/test_kernel_install.py
 logged runtime-guards python3 tests/test_runtime.py
