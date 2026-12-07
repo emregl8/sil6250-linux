@@ -2,6 +2,9 @@
 name = "sil6250"
 version = "0.1.0"
 edition = "2021"
+description = "Userspace transport, TLS-PSK engine, and matcher for the SIL6250 fingerprint sensor"
+license = "GPL-2.0-only"
+publish = false
 
 [dependencies]
 openssl = "0.10"
