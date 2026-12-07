@@ -7,7 +7,9 @@ Builds as a regular Rust library (`lib`) and is used by libfprint through `../si
 |-----------------|------------------------------------------------------------------|
 | `proto.rs`      | Mailbox frame build / parse / checksum                           |
 | `transport.rs`  | `/dev/sil6250` round-trip (shm write → strobe → IRQ → read), over `sil6250_uapi.h` UAPI |
-| `psk.rs`        | PSK provisioning (cmd `0x27`): key blob wrap/unwrap, key id            |
+| `control.rs`    | Shared operation deadline and cooperative cancellation           |
+| `secret.rs`     | Page-isolated `MADV_DONTDUMP` + best-effort `mlock` secret pages |
+| `psk.rs`        | PSK provisioning (cmd `0x27`): key blob wrap/unwrap, key id      |
 | `engine.rs`     | TLS-PSK secure channel + the `0x11→0x37→0x38` capture loop; blocking API |
 | `matcher.rs`    | Frame destripe + enroll-diversity NCC gate                       |
 | `sift.rs`       | Clean-room SIFT-128 + geometric-consistency matcher + quality gate |

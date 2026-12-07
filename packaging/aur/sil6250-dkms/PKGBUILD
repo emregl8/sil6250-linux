@@ -17,7 +17,7 @@ makedepends=('git')
 provides=("${_pkgbase}-dkms=${pkgver}")
 conflicts=("${_pkgbase}-dkms")
 install=sil6250-dkms.install
-source=("git+https://github.com/emregl8/sil6250-linux.git#branch=feat/libfprint-backend")
+source=("git+https://github.com/emregl8/sil6250-linux.git#branch=main")
 sha256sums=('SKIP')
 
 pkgver() {

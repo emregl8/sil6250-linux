@@ -2,7 +2,7 @@
 
 `sil6250-dkms/` packages the kernel module and root-only udev rule. It is not
 published in the AUR; build it locally with `makepkg -si` in that directory.
-Its VCS source follows this fork's `feat/libfprint-backend` branch.
+Its VCS source follows this fork's `main` branch.
 
 The userspace path uses the distribution's standard `fprintd`, PolicyKit
 policy and PAM module, plus the patched libfprint and Rust bridge. Build and
