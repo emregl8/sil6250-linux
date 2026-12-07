@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..635ede21
 --- /dev/null
 +++ b/libfprint/drivers/sil6250.c
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1055 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#define FP_COMPONENT "sil6250"
@@ -371,6 +371,7 @@ index 00000000..635ede21
 +  Operation *op = task_data;
 +  Sil6250Engine *engine = NULL;
 +  OperationResult *result = NULL;
++  GError *task_error = NULL;
 +  g_autoptr(GCancellable) scan_cancellable = g_object_ref (op->scan_cancellable);
 +  g_autoptr(SensitiveBytes) kept_frames = NULL;
 +  guint accepted = 0;
@@ -389,8 +390,8 @@ index 00000000..635ede21
 +
 +  if (g_cancellable_is_cancelled (cancellable))
 +    {
-+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-+                               "SIL6250 scan cancelled");
++      g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                           "SIL6250 scan cancelled");
 +      goto out;
 +    }
 +
@@ -399,16 +400,16 @@ index 00000000..635ede21
 +      engine = sil6250_engine_new (op->path);
 +      if (engine == NULL)
 +        {
-+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                   "Could not open SIL6250 sensor");
++          g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Could not open SIL6250 sensor");
 +          goto out;
 +        }
 +      if (!sil6250_engine_set_control (engine,
 +                                       control_timeout_ms (has_deadline, deadline),
 +                                       scan_cancelled, scan_cancellable))
 +        {
-+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                   "Could not set SIL6250 operation deadline");
++          g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Could not set SIL6250 operation deadline");
 +          goto out;
 +        }
 +    }
@@ -465,8 +466,8 @@ index 00000000..635ede21
 +            break;
 +          if (engine == NULL)
 +            {
-+              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                       "Could not reopen SIL6250 sensor after sleep");
++              g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not reopen SIL6250 sensor after sleep");
 +              goto out;
 +            }
 +          reopen_budget = REOPEN_ATTEMPTS;
@@ -475,8 +476,8 @@ index 00000000..635ede21
 +                                            control_timeout_ms (has_deadline, deadline),
 +                                            scan_cancelled, scan_cancellable))
 +        {
-+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                   "Could not set SIL6250 operation deadline");
++          g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Could not set SIL6250 operation deadline");
 +          goto out;
 +        }
 +
@@ -499,8 +500,8 @@ index 00000000..635ede21
 +        {
 +          if (++recoveries > REOPEN_ATTEMPTS)
 +            {
-+              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                       "SIL6250 sensor did not recover after sleep");
++              g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "SIL6250 sensor did not recover after sleep");
 +              goto out;
 +            }
 +          g_clear_pointer (&engine, sil6250_engine_free);
@@ -519,8 +520,8 @@ index 00000000..635ede21
 +      quality = sil6250_frame_quality (raw, sizeof raw);
 +      if (!isfinite (quality) || quality < 0.0f || quality > 1.0f)
 +        {
-+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-+                                   "Invalid SIL6250 image quality");
++          g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                               "Invalid SIL6250 image quality");
 +          goto out;
 +        }
 +      if (quality < QUALITY_MIN)
@@ -531,8 +532,6 @@ index 00000000..635ede21
 +          else if (++poor_scans >= MAX_POOR_SCANS)
 +            {
 +              result->retry_error = TRUE;
-+              g_task_return_pointer (task, result, operation_result_free);
-+              result = NULL;
 +              goto out;
 +            }
 +          sil6250_engine_wait_lift (engine, 4000);
@@ -550,8 +549,8 @@ index 00000000..635ede21
 +          explicit_bzero (raw, sizeof raw);
 +          if (probe == NULL)
 +            {
-+              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                       "Could not extract SIL6250 probe");
++              g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not extract SIL6250 probe");
 +              goto out;
 +            }
 +          if (op->kind == OP_VERIFY)
@@ -560,8 +559,8 @@ index 00000000..635ede21
 +              fp_dbg ("scan quality %.3f, verify match %d", quality, matched);
 +              if (matched < 0)
 +                {
-+                  g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-+                                           "Invalid SIL6250 enrollment data");
++                  g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                                       "Invalid SIL6250 enrollment data");
 +                  goto out;
 +                }
 +              if (matched == 1)
@@ -580,8 +579,8 @@ index 00000000..635ede21
 +                  fp_dbg ("scan quality %.3f, gallery %u score %d", quality, i, score);
 +                  if (score < 0)
 +                    {
-+                      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-+                                               "Invalid SIL6250 enrollment data");
++                      g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                                           "Invalid SIL6250 enrollment data");
 +                      goto out;
 +                    }
 +                  if (score > best_score)
@@ -596,11 +595,7 @@ index 00000000..635ede21
 +              (has_deadline && g_get_monotonic_time () >= deadline))
 +            break;
 +          if (result->matched || ++scanned == VERIFY_SCANS)
-+            {
-+              g_task_return_pointer (task, result, operation_result_free);
-+              result = NULL;
-+              goto out;
-+            }
++            goto out;
 +          if (!sil6250_engine_wait_lift (engine, 4000))
 +            {
 +              if (pause_for_suspend (self, task, cancellable, &engine, &scan_cancellable))
@@ -616,8 +611,6 @@ index 00000000..635ede21
 +                }
 +              if (g_cancellable_is_cancelled (cancellable))
 +                break;
-+              g_task_return_pointer (task, result, operation_result_free);
-+              result = NULL;
 +              goto out;
 +            }
 +          queue_finger_status (task, action, FP_FINGER_STATUS_NEEDED,
@@ -654,8 +647,8 @@ index 00000000..635ede21
 +                                                        feature, sizeof feature);
 +          if (feature_len <= 0)
 +            {
-+              g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
-+                                       "Could not extract SIL6250 features");
++              g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Could not extract SIL6250 features");
 +              goto out;
 +            }
 +          guint32 size_le = GUINT32_TO_LE ((guint32) feature_len);
@@ -670,8 +663,6 @@ index 00000000..635ede21
 +              if (g_cancellable_is_cancelled (cancellable) ||
 +                  (has_deadline && g_get_monotonic_time () >= deadline))
 +                break;
-+              g_task_return_pointer (task, result, operation_result_free);
-+              result = NULL;
 +              goto out;
 +            }
 +        }
@@ -679,24 +670,32 @@ index 00000000..635ede21
 +    }
 +
 +  if (g_cancellable_is_cancelled (cancellable))
-+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-+                             "SIL6250 scan cancelled");
++    g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                         "SIL6250 scan cancelled");
 +  else if (scanned > 0 && (!has_deadline || g_get_monotonic_time () < deadline))
-+    {
-+      g_task_return_pointer (task, result, operation_result_free);
-+      result = NULL;
-+    }
++    ;
 +  else
-+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
-+                             "SIL6250 scan timed out");
++    g_set_error_literal (&task_error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
++                         "SIL6250 scan timed out");
 +
 +out:
-+  operation_result_free (result);
++  /* Release /dev/sil6250, wipe temporary frames, and clear worker state before
++   * signalling GTask completion so scan_done(), suspend, or a back-to-back scan
++   * can never observe an open handle or have its state clobbered by teardown. */
++  g_clear_pointer (&kept_frames, sensitive_bytes_unref);
 +  g_clear_pointer (&engine, sil6250_engine_free);
 +  g_mutex_lock (&self->state_lock);
 +  self->worker_active = FALSE;
 +  g_clear_object (&self->scan_cancellable);
 +  g_mutex_unlock (&self->state_lock);
++
++  if (task_error != NULL)
++    {
++      operation_result_free (result);
++      g_task_return_error (task, task_error);
++    }
++  else
++    g_task_return_pointer (task, result, operation_result_free);
 +}
 +
 +static void
@@ -1153,7 +1152,7 @@ new file mode 100644
 index 00000000..c02113ec
 --- /dev/null
 +++ b/tests/test-sil6250.c
-@@ -0,0 +1,1142 @@
+@@ -0,0 +1,1173 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +
 +#include "drivers_api.h"
@@ -1201,6 +1200,7 @@ index 00000000..c02113ec
 +  gboolean wait_lift_control;
 +  gboolean cancel_extract;
 +  guint match_gallery;
++  guint free_delay_us;
 +  GCancellable *cancellable;
 +} mock;
 +
@@ -1240,6 +1240,8 @@ index 00000000..c02113ec
 +sil6250_engine_free (Sil6250Engine *handle)
 +{
 +  g_assert_true (handle == &engine);
++  if (mock.free_delay_us > 0)
++    g_usleep (mock.free_delay_us);
 +  g_atomic_int_inc (&mock.freed);
 +}
 +
@@ -1726,6 +1728,33 @@ index 00000000..c02113ec
 +  g_assert_false (match);
 +  g_assert_cmpint (g_get_monotonic_time () - start, <, G_USEC_PER_SEC);
 +  g_assert_cmpint (mock.freed, ==, 1);
++}
++
++static void
++test_teardown_completes_before_verify_finish (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean match = FALSE;
++  gint64 start;
++  (void) data;
++
++  /* Simulate real engine teardown latency (OpenSSL close + TX wipe + fd close). */
++  mock.free_delay_us = 20000;
++  g_assert_true (verify (fixture, &match, &error));
++  g_assert_no_error (error);
++  g_assert_true (match);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 1);
++
++  /* An immediate back-to-back scan must keep its own cancellable intact. */
++  mock.free_delay_us = 0;
++  mock.wait_control = TRUE;
++  start = g_get_monotonic_time ();
++  g_timeout_add (20, cancel_scan, fixture->cancellable);
++  g_assert_false (verify (fixture, &match, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++  g_assert_false (match);
++  g_assert_cmpint (g_get_monotonic_time () - start, <, G_USEC_PER_SEC);
++  g_assert_cmpint (g_atomic_int_get (&mock.freed), ==, 2);
 +}
 +
 +static void
@@ -2278,6 +2307,7 @@ index 00000000..c02113ec
 +  ADD_TEST ("verify/cancel-match", test_cancelled_match);
 +  ADD_TEST ("verify/cancel-waiting", test_cancel_waiting);
 +  ADD_TEST ("verify/cancel-capture", test_cancel_capture);
++  ADD_TEST ("verify/teardown-before-finish", test_teardown_completes_before_verify_finish);
 +  ADD_TEST ("verify/suspend-resume", test_verify_suspend_resume);
 +  ADD_TEST ("verify/suspend-cancel", test_verify_suspend_cancel);
 +  ADD_TEST ("verify/multi-suspend-resume", test_verify_multi_suspend_resume);
