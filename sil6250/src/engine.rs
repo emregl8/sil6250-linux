@@ -19,7 +19,8 @@ use crate::proto::{
 };
 use crate::psk;
 use crate::transport::{
-    PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
+    PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_TX_BUF_SIZE, PETAIC_XFER_DEFER_TX_CLEAR,
+    PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
 };
 
 // ---- PSK keys --------------------------------------------------------------
@@ -516,11 +517,14 @@ fn send_psk(
     let payload = Zeroizing::new(payload);
     let mut rx = Zeroizing::new([0u8; 64]);
     let ack_ms = bounded_timeout(deadline, SET_PSK_ACK_MS)?;
+    // Keep the obfuscated PSK frame wiped across both the initial transfer and
+    // any stale-IRQ retry read, without clearing TX SRAM before the retry completes.
+    let mut dev = dev.tx_wipe_guard(PETAIC_TX_BUF_SIZE);
     // One try only: a missing ack is the caller's cue to fall back, not to
     // push the key again.
     dev.xfer_raw(
         PETAIT_CMD_SET_PSK, psk::SET_PSK_DIR, psk::SET_PSK_WIDTH, psk::SET_PSK_OUTER, be32,
-        &payload[..], &mut rx[..], 1, ack_ms, 0,
+        &payload[..], &mut rx[..], 1, ack_ms, PETAIC_XFER_DEFER_TX_CLEAR,
     )?;
     // The level IRQ can fire on the previous transaction's leftover and hand
     // us that response again; give the real answer one more window.

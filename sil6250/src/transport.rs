@@ -46,6 +46,7 @@ pub const PETAIC_TX_BUF_SIZE: usize = 0x200;
 
 pub const PETAIC_XFER_READ_ONLY: u32 = 1 << 0;
 pub const PETAIC_XFER_NO_IRQ: u32 = 1 << 1;
+pub const PETAIC_XFER_DEFER_TX_CLEAR: u32 = 1 << 2;
 
 const NOTIFY_HIGH_MS: u64 = 10;
 const READ_POST_MS: u64 = 20;
@@ -256,11 +257,16 @@ impl PetaicDev {
     }
 
     /// Clear `len` qword-aligned bytes in the TX region without strobing write_done.
-    fn shm_clear_tx(&self, len: usize) {
+    pub fn clear_tx(&self, len: usize) {
         let clear_len = len.min(self.window_size) & !7;
         unsafe {
             clear_qwords_volatile(self.window.as_ptr(), clear_len);
         }
+    }
+
+    /// Acquire a scoped guard that wipes `len` bytes of the TX region on drop.
+    pub fn tx_wipe_guard(&mut self, len: usize) -> TxWipeGuard<'_> {
+        TxWipeGuard { dev: self, len }
     }
 
     /// Qword-aligned read from the RX region (+0x200).
@@ -409,8 +415,10 @@ impl PetaicDev {
         }
 
         let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
-        let _psk_tx_wipe = (!read_only && is_psk_frame(&tx[..frame_len]))
-            .then_some(TxClearGuard(self, frame_len));
+        let _psk_tx_wipe = ((flags & PETAIC_XFER_DEFER_TX_CLEAR) == 0
+            && !read_only
+            && is_psk_frame(&tx[..frame_len]))
+        .then_some(TxClearGuard(self, frame_len));
         let tries = if tries == 0 { 1 } else { tries };
         for _ in 0..tries {
             self.check_control()?;
@@ -483,7 +491,32 @@ struct TxClearGuard<'a>(&'a PetaicDev, usize);
 
 impl Drop for TxClearGuard<'_> {
     fn drop(&mut self) {
-        self.0.shm_clear_tx(self.1);
+        self.0.clear_tx(self.1);
+    }
+}
+
+/// RAII guard that wipes `len` bytes of TX MMIO SRAM when dropped.
+pub struct TxWipeGuard<'a> {
+    dev: &'a mut PetaicDev,
+    len: usize,
+}
+
+impl std::ops::Deref for TxWipeGuard<'_> {
+    type Target = PetaicDev;
+    fn deref(&self) -> &Self::Target {
+        self.dev
+    }
+}
+
+impl std::ops::DerefMut for TxWipeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dev
+    }
+}
+
+impl Drop for TxWipeGuard<'_> {
+    fn drop(&mut self) {
+        self.dev.clear_tx(self.len);
     }
 }
 
