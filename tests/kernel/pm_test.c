@@ -488,6 +488,15 @@ static int pm_test_mmap_hardening(struct sil6250 *s)
 		s->open_count = 0;
 	}
 
+	/* Read-only fds must not mutate GPIO lines or IRQ mask state. */
+	file->f_mode = FMODE_READ;
+	if (sil6250_ioctl(file, SIL6250_SET_GPIO, 0) != -EPERM ||
+	    sil6250_ioctl(file, SIL6250_WAIT_IRQ, 0) != -EPERM ||
+	    sil6250_ioctl(file, 0xdeadbeefU, 0) != -ENOTTY) {
+		ret = -EPROTO;
+		goto out;
+	}
+
 	/* Window alignment and upper-bound checks. */
 	if (sil6250_valid_window(PAGE_SIZE + 1, PAGE_SIZE) ||
 	    sil6250_valid_window(PAGE_SIZE, 0) ||

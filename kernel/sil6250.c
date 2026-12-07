@@ -368,6 +368,8 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		struct sil6250_gpio g;
 		struct gpio_desc *d;
 
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EPERM;
 		if (copy_from_user(&g, uarg, sizeof(g)))
 			return -EFAULT;
 		if (g.value > 1)
@@ -396,6 +398,8 @@ static long sil6250_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SIL6250_WAIT_IRQ: {
 		struct sil6250_wait_irq w;
 
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EPERM;
 		if (copy_from_user(&w, uarg, sizeof(w)))
 			return -EFAULT;
 		if (w._pad)
@@ -544,6 +548,7 @@ static int sil6250_probe(struct platform_device *pdev)
 	s->misc.minor = MISC_DYNAMIC_MINOR;
 	s->misc.name = SIL6250_DRV_NAME;
 	s->misc.fops = &sil6250_fops;
+	s->misc.mode = 0600;
 	s->misc.parent = &pdev->dev;
 	ret = misc_register(&s->misc);
 	if (ret)
