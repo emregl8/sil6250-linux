@@ -9,6 +9,7 @@ pub const PM_H: usize = 80;
 pub const PM_N: usize = PM_W * PM_H; // 5120
 
 /// Destriped, locally-normalized frame ready for matching.
+#[repr(align(64))]
 pub struct Frame {
     pub px: [f32; PM_N],
 }

@@ -19,14 +19,15 @@ use crate::matcher::{Frame, PM_H, PM_N, PM_W};
 pub const MAX_KPTS: usize = 200;
 pub const DESC_DIM: usize = 128;
 
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Keypoint {
+    pub desc: [f32; DESC_DIM],
     pub x: f32,
     pub y: f32,
     pub scale: f32,
     pub ori: f32,
     pub resp: f32,
-    pub desc: [f32; DESC_DIM],
 }
 
 impl Zeroize for Keypoint {
@@ -1502,7 +1503,7 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
             if (dp - dr).abs() <= tol
                 && ang_wrap(corr[i].dori - corr[j].dori).abs() <= PS_ORI_TOL
             {
-                let vec_rot = ang_wrap(rdy.atan2(rdx) - pdy.atan2(pdx));
+                let vec_rot = (pdx * rdy - pdy * rdx).atan2(pdx * rdx + pdy * rdy);
                 let vec_tol = PS_ORI_TOL + (PS_DIST_TOL_B / dmax).atan();
                 if ang_wrap(vec_rot - corr[i].dori).abs() <= vec_tol
                     && ang_wrap(vec_rot - corr[j].dori).abs() <= vec_tol
