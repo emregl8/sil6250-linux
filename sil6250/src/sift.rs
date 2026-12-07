@@ -595,11 +595,12 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
 
 const Q_BS: usize = 8;
 const Q_ENERGY: f32 = 6.0;
+const Q_MIN_BLOCKS: usize = 10;
 
 /// Orientation-tensor coherence quality score in [0, 1].
 ///
-/// High when the frame carries clear ridge flow; low for weak/dry presses.
-/// Reject frames below ~0.52 and request a re-scan.
+/// High when the frame carries clear ridge flow across enough sensor area;
+/// low for weak/dry presses or tiny corner touches. Reject frames below ~0.52.
 pub fn quality(f: &Frame) -> f32 {
     let nbx = PM_W / Q_BS;
     let nby = PM_H / Q_BS;
@@ -634,7 +635,12 @@ pub fn quality(f: &Frame) -> f32 {
             cohsum += coher;
         }
     }
-    if covered == 0 { 0.0 } else { (cohsum / covered as f64) as f32 }
+    if covered == 0 {
+        0.0
+    } else {
+        let coverage = (covered as f64 / Q_MIN_BLOCKS as f64).min(1.0);
+        ((cohsum / covered as f64) * coverage) as f32
+    }
 }
 
 // ---- Feature extraction ----------------------------------------------------
@@ -689,6 +695,7 @@ const PS_DIST_TOL_B: f32 = 2.5;
 const PS_ORI_TOL: f32 = 0.45;
 const PS_MIN_SEP: f32 = 3.0;
 const SE2_REPROJ_TOL: f32 = 2.5;
+const MIN_INLIER_SPAN: f32 = 10.0;
 
 #[inline(always)]
 fn desc_dist2_scalar(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
@@ -962,16 +969,36 @@ fn se2_inliers(corr: &[Corr], clique: &[usize]) -> i32 {
     let ct = theta.cos();
     let st = theta.sin();
     let tol2 = SE2_REPROJ_TOL * SE2_REPROJ_TOL;
-    let mut count = 0i32;
+    let mut accepted = Zeroizing::new(Vec::with_capacity(clique.len()));
     for &idx in clique {
         let p = &corr[idx];
         let ex = (ct * p.px - st * p.py + tx) - p.rx;
         let ey = (st * p.px + ct * p.py + ty) - p.ry;
         if ex * ex + ey * ey <= tol2 && ang_wrap(p.dori - theta).abs() <= PS_ORI_TOL {
-            count += 1;
+            accepted.push(idx);
         }
     }
-    count
+    if accepted.len() >= 5 {
+        let min_span2 = MIN_INLIER_SPAN * MIN_INLIER_SPAN;
+        let mut max_p2 = 0.0f32;
+        let mut max_r2 = 0.0f32;
+        for a in 0..accepted.len() {
+            let ca = &corr[accepted[a]];
+            for b in a + 1..accepted.len() {
+                let cb = &corr[accepted[b]];
+                let pdx = ca.px - cb.px;
+                let pdy = ca.py - cb.py;
+                let rdx = ca.rx - cb.rx;
+                let rdy = ca.ry - cb.ry;
+                max_p2 = max_p2.max(pdx * pdx + pdy * pdy);
+                max_r2 = max_r2.max(rdx * rdx + rdy * rdy);
+            }
+        }
+        if max_p2 < min_span2 || max_r2 < min_span2 {
+            return 0;
+        }
+    }
+    accepted.len() as i32
 }
 
 /// Geometric inlier count of `probe` vs `reference`.
@@ -1272,6 +1299,50 @@ mod matching_tests {
             p.desc[0] = 1.0;
         }
         assert_eq!(match_features(&same_probe, &probe), 0);
+    }
+
+    #[test]
+    fn rejects_micro_patch_clustered_inliers() {
+        // Five keypoints packed inside a 7x7 px micro-patch (max diameter < 10 px)
+        // must not produce a valid match even when descriptors and SE(2) match.
+        let coords = [(10.0, 10.0), (14.0, 10.0), (10.0, 14.0), (14.0, 14.0), (12.0, 17.5)];
+        let micro = Features {
+            kp: coords
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| {
+                    let mut desc = [0.0; DESC_DIM];
+                    desc[i] = 1.0;
+                    Keypoint { x, y, scale: 1.5, ori: 0.0, resp: 1.0, desc }
+                })
+                .collect(),
+        };
+        assert_eq!(match_features(&micro, &micro), 0);
+    }
+
+    #[test]
+    fn quality_penalizes_tiny_single_block_coverage() {
+        let ridge = |x: usize| match x % 4 {
+            0 => 0.0,
+            1 => 2.0,
+            2 => 0.0,
+            _ => -2.0,
+        };
+        let mut single = Frame { px: [0.0; PM_N] };
+        for y in 0..8 {
+            for x in 0..8 {
+                single.px[y * PM_W + x] = ridge(x);
+            }
+        }
+        assert!(quality(&single) > 0.0 && quality(&single) < 0.2);
+
+        let mut full = Frame { px: [0.0; PM_N] };
+        for y in 0..PM_H {
+            for x in 0..PM_W {
+                full.px[y * PM_W + x] = ridge(x);
+            }
+        }
+        assert!(quality(&full) > 0.9);
     }
 
     #[cfg(target_arch = "x86_64")]
