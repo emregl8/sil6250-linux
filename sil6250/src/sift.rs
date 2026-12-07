@@ -270,13 +270,16 @@ fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
             dst[x] = s;
         }
         let right_start = PM_W.saturating_sub(r).max(left_end);
-        for x in left_end..right_start {
-            let mut s = 0.0f32;
-            let base = x - r;
+        if left_end < right_start {
+            let interior = &mut dst[left_end..right_start];
+            interior.fill(0.0);
             for i in 0..klen {
-                s += k[i] * src[base + i];
+                let ki = k[i];
+                let shifted = &src[left_end - r + i..right_start - r + i];
+                for (d, &s) in interior.iter_mut().zip(shifted.iter()) {
+                    *d += ki * s;
+                }
             }
-            dst[x] = s;
         }
         for x in right_start..PM_W {
             let mut s = 0.0f32;
@@ -306,13 +309,21 @@ fn gaussian_blur(inp: &[f32; PM_N], out: &mut [f32; PM_N], sigma: f32) {
 
 fn gradients(img: &[f32; PM_N], gx: &mut [f32; PM_N], gy: &mut [f32; PM_N]) {
     for y in 0..PM_H {
+        let row = &img[y * PM_W..(y + 1) * PM_W];
+        let row_u = &img[y.saturating_sub(1) * PM_W..(y.saturating_sub(1) + 1) * PM_W];
+        let yd = (y + 1).min(PM_H - 1);
+        let row_d = &img[yd * PM_W..(yd + 1) * PM_W];
+        let gxr = &mut gx[y * PM_W..(y + 1) * PM_W];
+        let gyr = &mut gy[y * PM_W..(y + 1) * PM_W];
+
+        gxr[0] = 0.5 * (row[1] - row[0]);
+        for x in 1..PM_W - 1 {
+            gxr[x] = 0.5 * (row[x + 1] - row[x - 1]);
+        }
+        gxr[PM_W - 1] = 0.5 * (row[PM_W - 1] - row[PM_W - 2]);
+
         for x in 0..PM_W {
-            let xl = if x > 0 { x - 1 } else { x };
-            let xr = if x < PM_W - 1 { x + 1 } else { x };
-            let yu = if y > 0 { y - 1 } else { y };
-            let yd = if y < PM_H - 1 { y + 1 } else { y };
-            gx[y * PM_W + x] = 0.5 * (img[y * PM_W + xr] - img[y * PM_W + xl]);
-            gy[y * PM_W + x] = 0.5 * (img[yd * PM_W + x] - img[yu * PM_W + x]);
+            gyr[x] = 0.5 * (row_d[x] - row_u[x]);
         }
     }
 }
@@ -434,6 +445,27 @@ fn spatial_nms(cand: &mut [Candidate], out: &mut [Candidate]) -> usize {
 // ---- Dominant orientation --------------------------------------------------
 
 const ORI_BINS: usize = 36;
+const ORI_MAX_D2: usize = 2 * 12 * 12; // radius <= 12 for max scale 3.0
+
+struct OriLut {
+    scale: f32,
+    radius: i32,
+    weights: [f32; ORI_MAX_D2 + 1],
+}
+
+impl OriLut {
+    fn new(scale: f32) -> Self {
+        let radius = (4.0 * scale + 0.5) as i32;
+        let sig = 1.5 * scale;
+        let expden = 2.0 * sig * sig;
+        let max_d2 = (2 * radius * radius) as usize;
+        let mut weights = [0.0f32; ORI_MAX_D2 + 1];
+        for (d2, slot) in weights.iter_mut().enumerate().take(max_d2.min(ORI_MAX_D2) + 1) {
+            *slot = (-(d2 as f32) / expden).exp();
+        }
+        Self { scale, radius, weights }
+    }
+}
 
 fn dominant_orientation(
     mag_img: &[f32; PM_N],
@@ -441,9 +473,11 @@ fn dominant_orientation(
     cx: f32,
     cy: f32,
     scale: f32,
+    luts: &[OriLut],
 ) -> f32 {
     let mut hist = Zeroizing::new([0f32; ORI_BINS]);
-    let radius = (4.0 * scale + 0.5) as i32;
+    let lut = luts.iter().find(|l| l.scale == scale);
+    let radius = lut.map_or((4.0 * scale + 0.5) as i32, |l| l.radius);
     let sig = 1.5 * scale;
     let expden = 2.0 * sig * sig;
     let xi = (cx + 0.5) as i32;
@@ -455,9 +489,14 @@ fn dominant_orientation(
 
     for dy in dy_min..=dy_max {
         let row = (yi + dy) as usize * PM_W;
+        let dy2 = dy * dy;
         for dx in dx_min..=dx_max {
             let idx = row + (xi + dx) as usize;
-            let w = (-(dx * dx + dy * dy) as f32 / expden).exp();
+            let d2 = (dx * dx + dy2) as usize;
+            let w = match lut {
+                Some(l) if d2 <= ORI_MAX_D2 => l.weights[d2],
+                _ => (-(d2 as f32) / expden).exp(),
+            };
             let mut ang = ang_img[idx];
             if ang < 0.0 {
                 ang += 2.0 * PI;
@@ -647,9 +686,10 @@ pub fn quality(f: &Frame) -> f32 {
 
 /// Extract keypoints and SIFT-128 descriptors from a destriped frame.
 pub fn extract(f: &Frame) -> Features {
+    const SCALES: [f32; 4] = [1.2, 1.6, 2.2, 3.0];
     const CAND_CAP: usize = MAX_KPTS * 8;
     let mut cand = Zeroizing::new(Vec::with_capacity(CAND_CAP));
-    for sigma in [1.2f32, 1.6, 2.2, 3.0] {
+    for sigma in SCALES {
         detect_scale(&f.px, sigma, &mut cand, CAND_CAP);
     }
 
@@ -670,6 +710,13 @@ pub fn extract(f: &Frame) -> Features {
         ang_img[i] = gyv.atan2(gxv);
     }
 
+    let ori_luts = [
+        OriLut::new(SCALES[0]),
+        OriLut::new(SCALES[1]),
+        OriLut::new(SCALES[2]),
+        OriLut::new(SCALES[3]),
+    ];
+
     let mut out = Features::new();
     for i in 0..nk {
         let mut kp = Keypoint {
@@ -680,7 +727,7 @@ pub fn extract(f: &Frame) -> Features {
             ori: 0.0,
             desc: [0.0; DESC_DIM],
         };
-        kp.ori = dominant_orientation(&mag_img, &ang_img, kp.x, kp.y, kp.scale);
+        kp.ori = dominant_orientation(&mag_img, &ang_img, kp.x, kp.y, kp.scale, &ori_luts);
         compute_descriptor(&mag_img, &ang_img, &mut kp);
         out.kp.push(kp);
     }
@@ -696,6 +743,7 @@ const PS_ORI_TOL: f32 = 0.45;
 const PS_MIN_SEP: f32 = 3.0;
 const SE2_REPROJ_TOL: f32 = 2.5;
 const MIN_INLIER_SPAN: f32 = 10.0;
+const MIN_INLIER_WIDTH: f32 = 2.5;
 
 #[inline(always)]
 fn desc_dist2_scalar(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
@@ -980,21 +1028,56 @@ fn se2_inliers(corr: &[Corr], clique: &[usize]) -> i32 {
     }
     if accepted.len() >= 5 {
         let min_span2 = MIN_INLIER_SPAN * MIN_INLIER_SPAN;
+        let min_width2 = MIN_INLIER_WIDTH * MIN_INLIER_WIDTH;
         let mut max_p2 = 0.0f32;
         let mut max_r2 = 0.0f32;
+        let mut p_pair = (0usize, 0usize);
+        let mut r_pair = (0usize, 0usize);
         for a in 0..accepted.len() {
             let ca = &corr[accepted[a]];
             for b in a + 1..accepted.len() {
                 let cb = &corr[accepted[b]];
                 let pdx = ca.px - cb.px;
                 let pdy = ca.py - cb.py;
+                let dp2 = pdx * pdx + pdy * pdy;
+                if dp2 > max_p2 {
+                    max_p2 = dp2;
+                    p_pair = (a, b);
+                }
                 let rdx = ca.rx - cb.rx;
                 let rdy = ca.ry - cb.ry;
-                max_p2 = max_p2.max(pdx * pdx + pdy * pdy);
-                max_r2 = max_r2.max(rdx * rdx + rdy * rdy);
+                let dr2 = rdx * rdx + rdy * rdy;
+                if dr2 > max_r2 {
+                    max_r2 = dr2;
+                    r_pair = (a, b);
+                }
             }
         }
         if max_p2 < min_span2 || max_r2 < min_span2 {
+            return 0;
+        }
+        // Reject degenerate 1D collinear alignments along a single ridge line.
+        let pa = &corr[accepted[p_pair.0]];
+        let pb = &corr[accepted[p_pair.1]];
+        let pvx = pb.px - pa.px;
+        let pvy = pb.py - pa.py;
+        let mut max_pcross2 = 0.0f32;
+        for &idx in accepted.iter() {
+            let c = &corr[idx];
+            let cross = pvx * (c.py - pa.py) - pvy * (c.px - pa.px);
+            max_pcross2 = max_pcross2.max(cross * cross);
+        }
+        let ra = &corr[accepted[r_pair.0]];
+        let rb = &corr[accepted[r_pair.1]];
+        let rvx = rb.rx - ra.rx;
+        let rvy = rb.ry - ra.ry;
+        let mut max_rcross2 = 0.0f32;
+        for &idx in accepted.iter() {
+            let c = &corr[idx];
+            let cross = rvx * (c.ry - ra.ry) - rvy * (c.rx - ra.rx);
+            max_rcross2 = max_rcross2.max(cross * cross);
+        }
+        if max_pcross2 < min_width2 * max_p2 || max_rcross2 < min_width2 * max_r2 {
             return 0;
         }
     }
@@ -1318,6 +1401,33 @@ mod matching_tests {
                 .collect(),
         };
         assert_eq!(match_features(&micro, &micro), 0);
+    }
+
+    #[test]
+    fn rejects_collinear_1d_inliers() {
+        let make = |coords: &[(f32, f32)]| Features {
+            kp: coords
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| {
+                    let mut desc = [0.0; DESC_DIM];
+                    desc[i] = 1.0;
+                    Keypoint { x, y, scale: 1.5, ori: 0.0, resp: 1.0, desc }
+                })
+                .collect(),
+        };
+
+        // 5 points on a 24 px straight horizontal line (span=24, width=0) -> rejected.
+        let line = make(&[(10.0, 20.0), (16.0, 20.0), (22.0, 20.0), (28.0, 20.0), (34.0, 20.0)]);
+        assert_eq!(match_features(&line, &line), 0);
+
+        // Near-collinear diagonal ribbon (width ~1 px < 2.5 px) -> rejected.
+        let ribbon = make(&[(10.0, 10.0), (16.0, 16.8), (22.0, 21.5), (28.0, 28.5), (34.0, 34.0)]);
+        assert_eq!(match_features(&ribbon, &ribbon), 0);
+
+        // Genuine 2D constellation (span >= 10 px, width >= 2.5 px) -> accepted.
+        let patch2d = make(&[(10.0, 10.0), (26.0, 10.0), (18.0, 18.0), (10.0, 26.0), (26.0, 26.0)]);
+        assert_eq!(match_features(&patch2d, &patch2d), 5);
     }
 
     #[test]
