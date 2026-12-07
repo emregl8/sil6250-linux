@@ -1192,24 +1192,28 @@ pub fn match_features(probe: &Features, reference: &Features) -> i32 {
         }
     }
 
-    // Greedy max-clique from each seed node + global SE(2) Kabsch verification.
+    // Greedy max-clique from each seed node in descending degree order + global SE(2) Kabsch fit.
+    // Visiting high-degree candidates first avoids trapping a genuine clique behind an early
+    // low-degree spurious correspondence; a single monotone pass is already maximal.
+    let mut order: Zeroizing<Vec<usize>> = Zeroizing::new((0..m).collect());
+    order.sort_unstable_by(|&a, &b| deg[b].cmp(&deg[a]).then_with(|| a.cmp(&b)));
     let mut clique: Zeroizing<Vec<usize>> = Zeroizing::new(Vec::with_capacity(m));
     let mut best_inliers = 0i32;
-    for s in 0..m {
+    for &s in order.iter() {
         if deg[s] + 1 <= best_inliers {
-            continue;
+            break;
         }
         clique.clear();
         clique.push(s);
-        for _pass in 0..2 {
-            for k in 0..m {
-                if k == s {
-                    continue;
-                }
-                let fits = clique.iter().all(|&t| comp[k * m + t] != 0);
-                if fits && !clique.contains(&k) {
-                    clique.push(k);
-                }
+        for &k in order.iter() {
+            if deg[k] + 1 <= best_inliers {
+                break;
+            }
+            if k == s {
+                continue;
+            }
+            if clique.iter().all(|&t| comp[k * m + t] != 0) {
+                clique.push(k);
             }
         }
         if clique.len() as i32 <= best_inliers {
@@ -1428,6 +1432,45 @@ mod matching_tests {
         // Genuine 2D constellation (span >= 10 px, width >= 2.5 px) -> accepted.
         let patch2d = make(&[(10.0, 10.0), (26.0, 10.0), (18.0, 18.0), (10.0, 26.0), (26.0, 26.0)]);
         assert_eq!(match_features(&patch2d, &patch2d), 5);
+    }
+
+    #[test]
+    fn degree_ordered_clique_recovers_genuine_cluster_past_early_outliers() {
+        // Place two early low-degree outlier correspondences at indices 0..2 that are
+        // each coincidentally compatible with some genuine nodes, followed by a genuine
+        // 6-keypoint 2D cluster at indices 2..8. Descending degree order must recover all 6.
+        let genuine = [
+            (10.0, 10.0),
+            (26.0, 10.0),
+            (42.0, 12.0),
+            (12.0, 26.0),
+            (28.0, 28.0),
+            (44.0, 30.0),
+        ];
+        let mut p_kp = Vec::new();
+        let mut r_kp = Vec::new();
+        // Two outliers placed first (low indices): matching descriptors, shifted inconsistently.
+        for (i, &(px, py, rx, ry)) in [
+            (10.0, 18.0, 10.0, 18.0),
+            (26.0, 18.0, 26.0, 18.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut desc = [0.0; DESC_DIM];
+            desc[i] = 1.0;
+            p_kp.push(Keypoint { x: px, y: py, scale: 1.5, ori: 0.0, resp: 1.0, desc });
+            // Shift reference by a conflicting translation so outliers don't fit the genuine shift.
+            r_kp.push(Keypoint { x: rx + 15.0, y: ry - 12.0, scale: 1.5, ori: 0.0, resp: 1.0, desc });
+        }
+        // Genuine 6-point cluster with consistent (+4, +6) translation.
+        for (i, &(x, y)) in genuine.iter().enumerate() {
+            let mut desc = [0.0; DESC_DIM];
+            desc[i + 10] = 1.0;
+            p_kp.push(Keypoint { x, y, scale: 1.5, ori: 0.0, resp: 1.0, desc });
+            r_kp.push(Keypoint { x: x + 4.0, y: y + 6.0, scale: 1.5, ori: 0.0, resp: 1.0, desc });
+        }
+        assert_eq!(match_features(&Features { kp: p_kp }, &Features { kp: r_kp }), 6);
     }
 
     #[test]
