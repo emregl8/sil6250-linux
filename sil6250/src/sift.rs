@@ -640,18 +640,33 @@ fn dominant_orientation(
     let dx_min = (-radius).max(-xi);
     let dx_max = radius.min(PM_W as i32 - 1 - xi);
 
-    for dy in dy_min..=dy_max {
-        let row = (yi + dy) as usize * PM_W;
-        let dy2 = dy * dy;
-        for dx in dx_min..=dx_max {
-            let idx = row + (xi + dx) as usize;
-            let d2 = (dx * dx + dy2) as usize;
-            let w = match lut {
-                Some(l) if d2 <= ORI_MAX_D2 => l.weights[d2],
-                _ => (-(d2 as f32) / expden).exp(),
-            };
-            let bin = ori_bin[idx] as usize;
-            hist[bin] += w * mag_img[idx];
+    if let Some(l) = lut {
+        let weights = &l.weights;
+        for dy in dy_min..=dy_max {
+            let row = (yi + dy) as usize * PM_W;
+            let mag_row = &mag_img[row..row + PM_W];
+            let bin_row = &ori_bin[row..row + PM_W];
+            let dy2 = dy * dy;
+            for dx in dx_min..=dx_max {
+                let col = (xi + dx) as usize;
+                let d2 = ((dx * dx + dy2) as usize).min(ORI_MAX_D2);
+                let bin = (bin_row[col] as usize).min(ORI_BINS - 1);
+                hist[bin] += weights[d2] * mag_row[col];
+            }
+        }
+    } else {
+        for dy in dy_min..=dy_max {
+            let row = (yi + dy) as usize * PM_W;
+            let mag_row = &mag_img[row..row + PM_W];
+            let bin_row = &ori_bin[row..row + PM_W];
+            let dy2 = dy * dy;
+            for dx in dx_min..=dx_max {
+                let col = (xi + dx) as usize;
+                let d2 = (dx * dx + dy2) as usize;
+                let w = (-(d2 as f32) / expden).exp();
+                let bin = (bin_row[col] as usize).min(ORI_BINS - 1);
+                hist[bin] += w * mag_row[col];
+            }
         }
     }
 
@@ -684,8 +699,44 @@ const PS_OBINS: usize = 8;
 const PS_MAGFAC: f32 = 3.0;
 const _: () = assert!(PS_OBINS == 8);
 
-fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Keypoint) {
-    let mut hist = Zeroizing::new([[[0f32; PS_OBINS]; PS_D]; PS_D]);
+#[inline(always)]
+fn floor_cell_scalar(v: f32) -> i32 {
+    if v < 0.0 { -1 } else { v as i32 }
+}
+
+#[inline(always)]
+fn trunc_bin_scalar(v: f32) -> i32 {
+    v as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn floor_cell_avx2(v: f32) -> i32 {
+    use std::arch::x86_64::*;
+    let s = _mm_set_ss(v);
+    _mm_cvttss_si32(_mm_floor_ss(s, s))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn trunc_bin_avx2(v: f32) -> i32 {
+    use std::arch::x86_64::*;
+    _mm_cvttss_si32(_mm_set_ss(v))
+}
+
+#[inline(always)]
+fn compute_descriptor_core(
+    mag_img: &[f32; PM_N],
+    ang_img: &[f32; PM_N],
+    kp: &mut Keypoint,
+    floor_cell: impl Fn(f32) -> i32,
+    trunc_bin: impl Fn(f32) -> i32,
+) {
+    // Pad 4x4 spatial cells by 1 on each side (6x6) so out-of-bounds border
+    // cells (-1 and 4) scatter harmlessly into indices 0 and 5 with zero branches.
+    let mut hist = Zeroizing::new([[[0f32; PS_OBINS]; PS_D + 2]; PS_D + 2]);
 
     let cell = PS_MAGFAC * kp.scale;
     let ct = kp.ori.cos();
@@ -701,6 +752,8 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
     let half_span = (PS_D as f32 * 0.5 + 0.5) * cell; // 2.5 * cell
     let dx_min_f = dx_min as f32;
     let dx_max_f = dx_max as f32;
+    let tau = 2.0 * PI;
+    let kp_ori = kp.ori;
 
     for dy in dy_min..=dy_max {
         let row = (yi + dy) as usize * PM_W;
@@ -742,6 +795,8 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
             continue;
         }
 
+        let mag_row = &mag_img[row..row + PM_W];
+        let ang_row = &ang_img[row..row + PM_W];
         for dx in r_dx_min..=r_dx_max {
             let dxf = dx as f32;
             let rx = (ct * dxf + st_dy) / cell;
@@ -752,22 +807,29 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
                 continue;
             }
 
-            let idx = row + (xi + dx) as usize;
+            let col = ((xi + dx) as usize).min(PM_W - 1);
             let w = (-(rx * rx + ry * ry) * inv_expden).exp();
-            let mut ang = ang_img[idx] - kp.ori;
-            while ang < 0.0 {
-                ang += 2.0 * PI;
+            let mut ang = ang_row[col] - kp_ori;
+            // Branchless wrap for the guaranteed [-3.1*PI, 1.1*PI] range; exact
+            // IEEE-754 parity with repeated +/- 2*PI loops.
+            ang += if ang < 0.0 { tau } else { 0.0 };
+            ang += if ang < 0.0 { tau } else { 0.0 };
+            ang -= if ang >= tau { tau } else { 0.0 };
+            if ang < 0.0 || ang >= tau {
+                while ang < 0.0 {
+                    ang += tau;
+                }
+                while ang >= tau {
+                    ang -= tau;
+                }
             }
-            while ang >= 2.0 * PI {
-                ang -= 2.0 * PI;
-            }
-            let obin = ang / (2.0 * PI) * PS_OBINS as f32;
-            let wmag = w * mag_img[idx];
+            let obin = ang / tau * PS_OBINS as f32;
+            let wmag = w * mag_row[col];
 
-            // Exact floor without calling libm floorf: cbx,cby in (-1,4), obin >= 0.
-            let x0 = if cbx < 0.0 { -1i32 } else { cbx as i32 };
-            let y0 = if cby < 0.0 { -1i32 } else { cby as i32 };
-            let o0 = obin as i32;
+            // Exact floor without calling libm floorf: cbx,cby in (-1,4), obin in [0,8].
+            let x0 = floor_cell(cbx);
+            let y0 = floor_cell(cby);
+            let o0 = trunc_bin(obin);
             let fx = cbx - x0 as f32;
             let fy = cby - y0 as f32;
             let fo = obin - o0 as f32;
@@ -777,50 +839,33 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
             let fx0 = 1.0 - fx;
             let fy0 = 1.0 - fy;
 
-            if (0..PS_D as i32).contains(&y0) {
-                let hy = &mut hist[y0 as usize];
-                let wmy = wmag * fy0;
-                if (0..PS_D as i32).contains(&x0) {
-                    let hx = &mut hy[x0 as usize];
-                    let w = wmy * fx0;
-                    hx[o_a] += w * wo0;
-                    hx[o_b] += w * fo;
-                }
-                let x1 = x0 + 1;
-                if (0..PS_D as i32).contains(&x1) {
-                    let hx = &mut hy[x1 as usize];
-                    let w = wmy * fx;
-                    hx[o_a] += w * wo0;
-                    hx[o_b] += w * fo;
-                }
-            }
-            let y1 = y0 + 1;
-            if (0..PS_D as i32).contains(&y1) {
-                let hy = &mut hist[y1 as usize];
-                let wmy = wmag * fy;
-                if (0..PS_D as i32).contains(&x0) {
-                    let hx = &mut hy[x0 as usize];
-                    let w = wmy * fx0;
-                    hx[o_a] += w * wo0;
-                    hx[o_b] += w * fo;
-                }
-                let x1 = x0 + 1;
-                if (0..PS_D as i32).contains(&x1) {
-                    let hx = &mut hy[x1 as usize];
-                    let w = wmy * fx;
-                    hx[o_a] += w * wo0;
-                    hx[o_b] += w * fo;
-                }
-            }
+            let ux0 = ((x0 + 1) as usize).min(PS_D);
+            let uy0 = ((y0 + 1) as usize).min(PS_D);
+
+            let wmy0 = wmag * fy0;
+            let w00 = wmy0 * fx0;
+            let w01 = wmy0 * fx;
+            hist[uy0][ux0][o_a] += w00 * wo0;
+            hist[uy0][ux0][o_b] += w00 * fo;
+            hist[uy0][ux0 + 1][o_a] += w01 * wo0;
+            hist[uy0][ux0 + 1][o_b] += w01 * fo;
+
+            let wmy1 = wmag * fy;
+            let w10 = wmy1 * fx0;
+            let w11 = wmy1 * fx;
+            hist[uy0 + 1][ux0][o_a] += w10 * wo0;
+            hist[uy0 + 1][ux0][o_b] += w10 * fo;
+            hist[uy0 + 1][ux0 + 1][o_a] += w11 * wo0;
+            hist[uy0 + 1][ux0 + 1][o_b] += w11 * fo;
         }
     }
 
-    // Flatten.
+    // Flatten interior 4x4 cells (indices 1..=4).
     let mut idx = 0;
     for iy in 0..PS_D {
         for ix in 0..PS_D {
             for io in 0..PS_OBINS {
-                kp.desc[idx] = hist[iy][ix][io];
+                kp.desc[idx] = hist[iy + 1][ix + 1][io];
                 idx += 1;
             }
         }
@@ -835,6 +880,29 @@ fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Key
     for v in &mut kp.desc {
         *v /= norm2;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn compute_descriptor_avx2(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Keypoint) {
+    compute_descriptor_core(
+        mag_img,
+        ang_img,
+        kp,
+        |v| floor_cell_avx2(v),
+        |v| trunc_bin_avx2(v),
+    );
+}
+
+fn compute_descriptor(mag_img: &[f32; PM_N], ang_img: &[f32; PM_N], kp: &mut Keypoint) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe {
+            compute_descriptor_avx2(mag_img, ang_img, kp);
+        }
+        return;
+    }
+    compute_descriptor_core(mag_img, ang_img, kp, floor_cell_scalar, trunc_bin_scalar);
 }
 
 // ---- Capture quality -------------------------------------------------------
@@ -2129,6 +2197,58 @@ mod matching_tests {
                     "sigma={sigma} pixel={i}: scalar={} avx2={}",
                     out_s[i],
                     out_a[i]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_compute_descriptor_matches_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 0x9e37_79b9_u32;
+        let mut mag = [0.0f32; PM_N];
+        let mut ang = [0.0f32; PM_N];
+        for i in 0..PM_N {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            mag[i] = ((state & 0xfff) as f32) * 0.005;
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            ang[i] = (((state & 0xffff) as f32) / 65535.0) * (2.0 * PI) - PI;
+        }
+        let oris = [-0.15f32, 0.0, 0.37, PI * 0.5, 2.31, PI, 4.71, 2.0 * PI - 0.01, 2.0 * PI + 0.12];
+        for (idx, (&scale, &ori)) in [1.2f32, 1.6, 2.2, 3.0]
+            .iter()
+            .cycle()
+            .zip(oris.iter())
+            .enumerate()
+        {
+            let base = Keypoint {
+                x: 8.0 + (idx as f32 * 5.7) % 48.0,
+                y: 8.0 + (idx as f32 * 7.3) % 64.0,
+                scale,
+                ori,
+                resp: 1.0,
+                desc: [0.0; DESC_DIM],
+            };
+            let mut kp_s = base;
+            let mut kp_a = base;
+            compute_descriptor_core(&mag, &ang, &mut kp_s, floor_cell_scalar, trunc_bin_scalar);
+            unsafe {
+                compute_descriptor_avx2(&mag, &ang, &mut kp_a);
+            }
+            for k in 0..DESC_DIM {
+                assert_eq!(
+                    kp_s.desc[k].to_bits(),
+                    kp_a.desc[k].to_bits(),
+                    "scale={scale} ori={ori} dim={k}: scalar={} avx2={}",
+                    kp_s.desc[k],
+                    kp_a.desc[k]
                 );
             }
         }
