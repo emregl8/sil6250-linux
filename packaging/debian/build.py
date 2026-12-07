@@ -95,7 +95,7 @@ def main():
             'RestrictSUIDSGID=yes\n'
             'LockPersonality=yes\n'
             'SystemCallArchitectures=native\n'
-            'SystemCallFilter=~@privileged ~@resources\n'
+            'SystemCallFilter=~@privileged @resources\n'
             'IPAddressDeny=any\n'
             'UMask=0077\n'
             'LimitCORE=0\n'

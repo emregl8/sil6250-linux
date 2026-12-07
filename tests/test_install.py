@@ -89,7 +89,7 @@ class InstallerTests(unittest.TestCase):
             "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
             "SystemCallArchitectures=native",
-            "SystemCallFilter=~@privileged ~@resources",
+            "SystemCallFilter=~@privileged @resources",
             "IPAddressDeny=any",
             "UMask=0077",
             "LimitCORE=0",
