@@ -108,6 +108,10 @@ def main():
             'LimitCORE=0\n'
             'CoredumpFilter=0x0\n'
         )
+        apparmor = stage / 'etc/apparmor.d/usr.libexec.fprintd'
+        apparmor.parent.mkdir(parents=True)
+        apparmor_template = (repo / 'packaging/apparmor/usr.libexec.fprintd.in').read_text()
+        apparmor.write_text(apparmor_template.replace('@LIBRARY_DIR@', '/' + str(library_path)))
         docs = stage / 'usr/share/doc' / package
         docs.mkdir(parents=True)
         shutil.copyfile(repo / 'LICENSE', docs / 'LICENSE')
@@ -137,10 +141,30 @@ def main():
             'Description: Native SIL6250 driver for standard fprintd\n'
             ' Private libfprint runtime and SIL6250 capture engine.\n'
             ' Existing enrollment records and PAM configuration are preserved.\n')
-        script = ('#!/bin/sh\nset -eu\n'
-                  'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n'
-                  '    systemctl daemon-reload\nfi\n')
-        for name in ['postinst', 'postrm']:
+        (metadata / 'conffiles').write_text('/etc/apparmor.d/usr.libexec.fprintd\n')
+        postinst = (
+            '#!/bin/sh\nset -eu\n'
+            'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n'
+            '    systemctl daemon-reload\nfi\n'
+            'if [ "${1:-}" = configure ] && [ -f /etc/apparmor.d/usr.libexec.fprintd ]; then\n'
+            '    if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then\n'
+            '        apparmor_parser -r -T -W /etc/apparmor.d/usr.libexec.fprintd || true\n'
+            '    fi\nfi\n'
+        )
+        postrm = (
+            '#!/bin/sh\nset -eu\n'
+            'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n'
+            '    systemctl daemon-reload\nfi\n'
+            'if [ "${1:-}" = purge ] && [ ! -e /etc/apparmor.d/usr.libexec.fprintd ]; then\n'
+            '    rm -f /etc/apparmor.d/disable/usr.libexec.fprintd || true\n'
+            '    rm -f /etc/apparmor.d/force-complain/usr.libexec.fprintd || true\n'
+            '    rm -f /etc/apparmor.d/local/usr.libexec.fprintd || true\n'
+            '    rm -f /var/cache/apparmor/*/usr.libexec.fprintd || true\n'
+            '    if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then\n'
+            "        printf 'profile fprintd {}\\n' | apparmor_parser -R 2>/dev/null || true\n"
+            '    fi\nfi\n'
+        )
+        for name, script in [('postinst', postinst), ('postrm', postrm)]:
             (metadata / name).write_text(script)
             (metadata / name).chmod(0o755)
         for path in [stage, *stage.rglob('*')]:

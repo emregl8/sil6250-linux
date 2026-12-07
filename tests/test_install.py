@@ -104,6 +104,29 @@ class InstallerTests(unittest.TestCase):
         ]:
             self.assertIn(line, text)
         self.assertNotIn("ExecStart", text)
+        apparmor = self.stage / "etc/apparmor.d/usr.libexec.fprintd"
+        self.assertEqual(apparmor.stat().st_mode & 0o777, 0o644)
+        apparmor_text = apparmor.read_text()
+        self.assertNotIn("@LIBRARY_DIR@", apparmor_text)
+        for line in [
+            "profile fprintd /usr/{libexec,lib/fprintd}/fprintd {",
+            "/usr/local/lib/sil6250/ r,",
+            "/usr/local/lib/sil6250/*.so* mr,",
+            "/dev/sil6250 rwk,",
+            "deny /home/** rwx,",
+            "deny /root/** rwx,",
+            "deny /etc/shadow r,",
+            "deny network inet,",
+            "deny network inet6,",
+            "include if exists <local/usr.libexec.fprintd>",
+        ]:
+            self.assertIn(line, apparmor_text)
+        parser = next((p for p in ("/usr/sbin/apparmor_parser", "/sbin/apparmor_parser")
+                       if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+        if parser is not None and os.path.isdir("/etc/apparmor.d/abstractions"):
+            parsed = subprocess.run([parser, "-Q", "-K"], input=apparmor_text,
+                                    capture_output=True, text=True)
+            self.assertEqual(parsed.returncode, 0, parsed.stderr)
         self.assert_no_system_commands()
 
     def test_invalid_runtime_is_rejected_without_partial_stage(self):

@@ -40,8 +40,8 @@ class PackageTests(unittest.TestCase):
 
     def archive_arguments(self):
         source = self.root / 'source'
-        for name in ['packaging/debian/build.py', 'tools/check_runtime.py',
-                     'integrations/libfprint/revision', 'LICENSE']:
+        for name in ['packaging/debian/build.py', 'packaging/apparmor/usr.libexec.fprintd.in',
+                     'tools/check_runtime.py', 'integrations/libfprint/revision', 'LICENSE']:
             target = source / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / name, target)
@@ -132,6 +132,23 @@ class PackageTests(unittest.TestCase):
             'CoredumpFilter=0x0',
         ]:
             self.assertIn(line, dropin_text)
+        apparmor = unpacked / 'etc/apparmor.d/usr.libexec.fprintd'
+        apparmor_text = apparmor.read_text()
+        self.assertNotIn('@LIBRARY_DIR@', apparmor_text)
+        triplet = subprocess.check_output(['dpkg-architecture', '-qDEB_HOST_MULTIARCH'],
+                                          text=True).strip()
+        self.assertIn(f'/usr/lib/{triplet}/sil6250/ r,', apparmor_text)
+        self.assertIn(f'/usr/lib/{triplet}/sil6250/*.so* mr,', apparmor_text)
+        self.assertIn('/dev/sil6250 rwk,', apparmor_text)
+        self.assertIn('deny /etc/shadow r,', apparmor_text)
+        self.assertIn('deny network inet,', apparmor_text)
+        control_dir = self.root / 'control'
+        subprocess.run(['dpkg-deb', '-e', str(archives[0]), str(control_dir)], check=True)
+        self.assertEqual((control_dir / 'conffiles').read_text(),
+                         '/etc/apparmor.d/usr.libexec.fprintd\n')
+        self.assertIn('apparmor_parser -r -T -W /etc/apparmor.d/usr.libexec.fprintd',
+                      (control_dir / 'postinst').read_text())
+        self.assertIn('apparmor_parser -R', (control_dir / 'postrm').read_text())
         self.assertEqual(list(self.output.glob('.sil6250-package-*')), [])
 
     def test_invalid_runtime_is_rejected_without_archive(self):

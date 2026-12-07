@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# AppArmor confinement profile for fprintd running the SIL6250 libfprint backend.
+
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile fprintd /usr/{libexec,lib/fprintd}/fprintd {
+  include <abstractions/base>
+  include <abstractions/dbus>
+  include <abstractions/openssl>
+
+  network netlink raw,
+
+  /usr/{libexec,lib/fprintd}/fprintd mr,
+  @LIBRARY_DIR@/ r,
+  @LIBRARY_DIR@/*.so* mr,
+
+  # SIL6250 sensor device (rw + flock) and enrolled templates only
+  /dev/sil6250 rwk,
+  /var/lib/fprint/ rw,
+  /var/lib/fprint/** rwk,
+
+  # Minimal user/group lookup without network or DNS access
+  /etc/nsswitch.conf r,
+  /etc/passwd r,
+  /etc/group r,
+  @{run}/systemd/userdb/ r,
+  @{run}/systemd/userdb/io.systemd.* rw,
+  @{run}/nscd/socket rw,
+  @{PROC}/sys/kernel/random/boot_id r,
+
+  # Read-only udev and sysfs enumeration
+  /etc/udev/udev.conf r,
+  @{run}/udev/data/** r,
+  /sys/bus/ r,
+  /sys/bus/** r,
+  /sys/class/ r,
+  /sys/class/** r,
+  /sys/devices/ r,
+  /sys/devices/** r,
+
+  # Runtime process metadata, config, and GLib/locale data
+  @{PROC}/@{pid}/** r,
+  @{PROC}/sys/kernel/osrelease r,
+  /etc/fprintd.conf r,
+  /usr/share/glib-2.0/** r,
+  /usr/share/locale/** r,
+
+  # Explicit defense-in-depth denials
+  deny /home/** rwx,
+  deny /root/** rwx,
+  deny /etc/shadow r,
+  deny network inet,
+  deny network inet6,
+
+  include if exists <local/usr.libexec.fprintd>
+}

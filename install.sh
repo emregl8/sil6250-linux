@@ -36,7 +36,9 @@ stage_userspace() (
     mkdir -p -- "$parent"
     temporary="$(mktemp -d "$parent/.sil6250-stage.XXXXXXXX")"
     trap 'rm -rf -- "$temporary"' EXIT
-    install -d "$temporary$library_dir" "$temporary/etc/systemd/system/fprintd.service.d"
+    install -d "$temporary$library_dir" \
+        "$temporary/etc/systemd/system/fprintd.service.d" \
+        "$temporary/etc/apparmor.d"
     install -m 0755 "$built/libfprint-2.so.2.0.0" "$temporary$library_dir/"
     install -m 0755 "$built/libsil6250_ffi.so.0" "$temporary$library_dir/"
     python3 "$HERE/tools/check_runtime.py" "$temporary$library_dir"
@@ -79,8 +81,12 @@ LimitCORE=0
 CoredumpFilter=0x0
 EOF
     chmod 0644 "$temporary/etc/systemd/system/fprintd.service.d/60-sil6250.conf"
+    sed "s|@LIBRARY_DIR@|$library_dir|g" \
+        "$HERE/packaging/apparmor/usr.libexec.fprintd.in" \
+        > "$temporary/etc/apparmor.d/usr.libexec.fprintd"
+    chmod 0644 "$temporary/etc/apparmor.d/usr.libexec.fprintd"
     mv -T -- "$temporary" "$stage_dir"
-    log "Staged standard fprintd libraries and override under $stage_dir"
+    log "Staged standard fprintd libraries, systemd override, and AppArmor profile under $stage_dir"
     log 'No system files, services, PAM settings or enrollment records were changed.'
 )
 

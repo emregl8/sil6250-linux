@@ -42,8 +42,9 @@ user (no system files are touched):
 ```
 
 Staged files are placed under `build/native/stage` (`libfprint-2.so.2.0.0`,
-`libsil6250_ffi.so.0`, and `fprintd.service.d/60-sil6250.conf`) only after
-passing ELF hardening and symbol checks (`tools/check_runtime.py`).
+`libsil6250_ffi.so.0`, `fprintd.service.d/60-sil6250.conf`, and an AppArmor
+profile at `etc/apparmor.d/usr.libexec.fprintd`) only after passing ELF
+hardening and symbol checks (`tools/check_runtime.py`).
 
 Build and install the kernel module with DKMS (requests `sudo`; supports Secure
 Boot MOK signing and does not unload a running module):
@@ -81,8 +82,9 @@ Software mitigations implemented in this fork:
   replay cache, 5-failure 30-second lockout across verify and identify, ambiguous
   identify tie rejection (`MAX_IDENTIFY_PRINTS = 64`), and zero-oracle debug
   logging.
-- **Runtime:** Full RELRO (`BIND_NOW`), NX stack, no `TEXTREL`/`RPATH`, and
-  restricted `fprintd.service` systemd sandboxing.
+- **Runtime:** Full RELRO (`BIND_NOW`), NX stack, no `TEXTREL`/`RPATH`,
+  restricted `fprintd.service` systemd sandboxing, and an AppArmor confinement
+  profile (`packaging/apparmor/usr.libexec.fprintd.in`).
 
 Hardware limits that software cannot fix:
 
