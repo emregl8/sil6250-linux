@@ -41,7 +41,7 @@ class PackageTests(unittest.TestCase):
     def archive_arguments(self):
         source = self.root / 'source'
         for name in ['packaging/debian/build.py', 'packaging/apparmor/usr.libexec.fprintd.in',
-                     'tools/check_runtime.py', 'integrations/libfprint/revision', 'LICENSE']:
+                     'packaging/systemd/sil6250-sleep.service', 'tools/check_runtime.py', 'integrations/libfprint/revision', 'LICENSE']:
             target = source / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / name, target)

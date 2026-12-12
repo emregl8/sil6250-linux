@@ -108,6 +108,10 @@ def main():
             'LimitCORE=0\n'
             'CoredumpFilter=0x0\n'
         )
+        units = stage / 'usr/lib/systemd/system'
+        shutil.copyfile(repo / 'packaging/systemd/sil6250-sleep.service', units / 'sil6250-sleep.service')
+        (units / 'sleep.target.wants').mkdir()
+        (units / 'sleep.target.wants/sil6250-sleep.service').symlink_to('../sil6250-sleep.service')
         apparmor = stage / 'etc/apparmor.d/usr.libexec.fprintd'
         apparmor.parent.mkdir(parents=True)
         apparmor_template = (repo / 'packaging/apparmor/usr.libexec.fprintd.in').read_text()

@@ -38,6 +38,7 @@ stage_userspace() (
     trap 'rm -rf -- "$temporary"' EXIT
     install -d "$temporary$library_dir" \
         "$temporary/etc/systemd/system/fprintd.service.d" \
+        "$temporary/etc/systemd/system/sleep.target.wants" \
         "$temporary/etc/apparmor.d"
     install -m 0755 "$built/libfprint-2.so.2.0.0" "$temporary$library_dir/"
     install -m 0755 "$built/libsil6250_ffi.so.0" "$temporary$library_dir/"
@@ -81,6 +82,8 @@ LimitCORE=0
 CoredumpFilter=0x0
 EOF
     chmod 0644 "$temporary/etc/systemd/system/fprintd.service.d/60-sil6250.conf"
+    install -m 0644 "$HERE/packaging/systemd/sil6250-sleep.service" "$temporary/etc/systemd/system/"
+    ln -s ../sil6250-sleep.service "$temporary/etc/systemd/system/sleep.target.wants/sil6250-sleep.service"
     sed "s|@LIBRARY_DIR@|$library_dir|g" \
         "$HERE/packaging/apparmor/usr.libexec.fprintd.in" \
         > "$temporary/etc/apparmor.d/usr.libexec.fprintd"
