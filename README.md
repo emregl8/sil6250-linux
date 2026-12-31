@@ -110,6 +110,12 @@ GCC) with ASan/UBSan, `fprintd` D-Bus/Polkit permission tests, multi-distro
 kernel builds (`W=1 -Werror`), QEMU kernel positive/mutation tests, and three
 `libFuzzer` targets.
 
+`tests/vm` boots the installed Debian packages in QEMU against a simulated
+sensor and replays hardware faults: late or lost responses, a mailbox left one
+response behind, blind finger detection after power-up, and suspend. See
+`tests/vm/run.py`. On real hardware, `fingerdiag` (`cargo build --release -p
+sil6250 --example fingerdiag`) tells blind detection from a broken image path.
+
 ## Credits and license
 
 - Based on [AlexDaichendt/sil6250-linux](https://github.com/AlexDaichendt/sil6250-linux)
