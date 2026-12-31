@@ -104,11 +104,8 @@ class InstallerTests(unittest.TestCase):
         ]:
             self.assertIn(line, text)
         self.assertNotIn("ExecStart", text)
-        sleep_unit = self.stage / "etc/systemd/system/sil6250-sleep.service"
-        self.assertEqual(sleep_unit.stat().st_mode & 0o777, 0o644)
-        self.assertIn("ExecStart=/usr/bin/systemctl stop fprintd.service", sleep_unit.read_text())
-        wants = self.stage / "etc/systemd/system/sleep.target.wants/sil6250-sleep.service"
-        self.assertEqual(wants.resolve(), sleep_unit)
+        self.assertEqual([p.name for p in (self.stage / "etc/systemd/system").iterdir()],
+                         ["fprintd.service.d"])
         apparmor = self.stage / "etc/apparmor.d/usr.libexec.fprintd"
         self.assertEqual(apparmor.stat().st_mode & 0o777, 0o644)
         apparmor_text = apparmor.read_text()
