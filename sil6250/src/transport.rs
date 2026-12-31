@@ -52,28 +52,44 @@ pub const PETAIC_XFER_DEFER_TX_CLEAR: u32 = 1 << 2;
 const NOTIFY_HIGH_MS: u64 = 10;
 const READ_POST_MS: u64 = 20;
 const WAIT_IRQ_DEFAULT_MS: u32 = 500;
+/// Upper bound for the RX-ready doorbell after an `xfer` request.
+const XFER_IRQ_MS: u32 = 200;
+/// Stale responses `xfer` consumes while waiting for its own.
+const XFER_STALE_DRAIN: u32 = 4;
+/// Doorbell wait before each `xfer` request for a response nobody consumed.
+const XFER_PRE_DRAIN_MS: u32 = 10;
+/// Doorbell wait per pending response in `drain_pending`.
+const DRAIN_IRQ_MS: u32 = 30;
+/// Most responses `drain_pending` discards.
+const DRAIN_PENDING_MAX: u32 = 8;
 const SLEEP_THRESHOLD: Duration = Duration::from_millis(100);
 
-fn sleep_offset() -> std::io::Result<Duration> {
-    fn read(clock: nix::libc::clockid_t) -> std::io::Result<Duration> {
-        let mut ts = nix::libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if unsafe { nix::libc::clock_gettime(clock, &mut ts) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if ts.tv_sec < 0 || ts.tv_nsec < 0 {
-            return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
-        }
-        Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+fn read_clock(clock: nix::libc::clockid_t) -> std::io::Result<Duration> {
+    let mut ts = nix::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { nix::libc::clock_gettime(clock, &mut ts) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let monotonic = read(nix::libc::CLOCK_MONOTONIC)?;
-    let boottime = read(nix::libc::CLOCK_BOOTTIME)?;
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+    }
+    Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+/// Time since boot, including time spent suspended.
+pub fn since_boot() -> std::io::Result<Duration> {
+    read_clock(nix::libc::CLOCK_BOOTTIME)
+}
+
+pub(crate) fn sleep_offset() -> std::io::Result<Duration> {
+    let monotonic = read_clock(nix::libc::CLOCK_MONOTONIC)?;
+    let boottime = since_boot()?;
     Ok(boottime.saturating_sub(monotonic))
 }
 
-fn slept_since(opened: Duration, current: Duration) -> bool {
+pub(crate) fn slept_since(opened: Duration, current: Duration) -> bool {
     current.saturating_sub(opened) > SLEEP_THRESHOLD
 }
 
@@ -293,6 +309,45 @@ impl PetaicDev {
         Ok(())
     }
 
+    /// Discard responses the EC staged before this session sent anything. The
+    /// sensor MCU stays powered across reboots, so an unread response would
+    /// otherwise keep the mailbox one response behind.
+    pub fn drain_pending(&self) -> std::io::Result<u32> {
+        self.drain_staged(DRAIN_IRQ_MS, DRAIN_PENDING_MAX)
+    }
+
+    /// Acknowledge and discard up to `max` staged responses, waiting `irq_ms`
+    /// for each doorbell.
+    fn drain_staged(&self, irq_ms: u32, max: u32) -> std::io::Result<u32> {
+        let mut rx = Zeroizing::new([0u8; 64]);
+        let mut drained = 0;
+        while drained < max && self.response_staged(irq_ms)? {
+            self.shm_read(&mut rx[..])?;
+            if Self::dead_window(&rx[..]) {
+                break;
+            }
+            if self.verbose {
+                self.dump("RX-STALE", &rx[..32]);
+            }
+            self.strobe_read_done()?;
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
+    /// Whether the doorbell fires within `irq_ms`. Cancellation, sleep and an
+    /// exhausted operation budget are errors, not a missing response.
+    fn response_staged(&self, irq_ms: u32) -> std::io::Result<bool> {
+        match self.wait_irq(irq_ms) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                self.check_control()?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn dead_window(rx: &[u8]) -> bool {
         rx.len() >= 8 && rx[..8].iter().all(|&b| b == 0xff)
     }
@@ -350,34 +405,54 @@ impl PetaicDev {
         let mut rx = Zeroizing::new([0u8; PETAIC_READ_CHUNK_MAX]);
         let _psk_tx_wipe = is_psk_frame(&tx[..frame_len]).then_some(TxClearGuard(self, frame_len));
         let tries = if tries == 0 { 1 } else { tries };
+        let irq_ms = XFER_IRQ_MS.max(timeout_ms);
+        let read_len = PETAIC_READ_CHUNK_MAX & !7;
         for _ in 0..tries {
             self.check_control()?;
+            // Anything staged before the request was never consumed, such as
+            // the second answer to a re-sent request. Accepting it would leave
+            // the mailbox one response behind for good.
+            self.drain_staged(XFER_PRE_DRAIN_MS, XFER_STALE_DRAIN)?;
             self.shm_write(&tx[..frame_len])?;
             self.strobe_write_done()?;
-            self.pause(Duration::from_millis(if timeout_ms == 0 { 10 } else { timeout_ms as u64 }))?;
-            let read_len = PETAIC_READ_CHUNK_MAX & !7;
-            self.shm_read(&mut rx[..read_len])?;
-            if self.verbose {
-                self.dump("RX", &rx[..48.min(read_len)]);
-            }
-            if Self::dead_window(&rx[..read_len]) {
-                continue;
-            }
-            // Win-style success: OutputBuffer at offset 7 with verified length and checksum.
-            if let Some(data) = parse_rx_response(&rx[..read_len], cmd, 0x04) {
-                if expected_rx_len > 0 && data.len() >= expected_rx_len {
-                    self.strobe_read_done()?;
-                    rx_buf[..expected_rx_len].copy_from_slice(&data[..expected_rx_len]);
-                    return Ok(expected_rx_len);
+            // Read the window only while the doorbell says a response is
+            // staged. After a timeout it still holds the previous response,
+            // which carries the same command when polling.
+            let deadline = Instant::now() + Duration::from_millis(irq_ms as u64);
+            let mut stale = 0;
+            while stale <= XFER_STALE_DRAIN {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                if left == 0 || !self.response_staged(left)? {
+                    break;
                 }
-            }
-            if let Some(f) = parse_frame(&rx[..read_len]) {
-                if f.cmd == cmd && f.checksum_ok {
-                    self.strobe_read_done()?;
-                    let n = f.payload.len().min(rx_buf.len());
-                    rx_buf[..n].copy_from_slice(&f.payload[..n]);
-                    return Ok(n);
+                self.shm_read(&mut rx[..read_len])?;
+                if self.verbose {
+                    self.dump("RX", &rx[..48.min(read_len)]);
                 }
+                if Self::dead_window(&rx[..read_len]) {
+                    break;
+                }
+                // Win-style success: OutputBuffer at offset 7 with verified length and checksum.
+                if let Some(data) = parse_rx_response(&rx[..read_len], cmd, 0x04) {
+                    if expected_rx_len > 0 && data.len() >= expected_rx_len {
+                        self.strobe_read_done()?;
+                        rx_buf[..expected_rx_len].copy_from_slice(&data[..expected_rx_len]);
+                        return Ok(expected_rx_len);
+                    }
+                }
+                if let Some(f) = parse_frame(&rx[..read_len]) {
+                    if f.cmd == cmd && f.checksum_ok {
+                        self.strobe_read_done()?;
+                        let n = f.payload.len().min(rx_buf.len());
+                        rx_buf[..n].copy_from_slice(&f.payload[..n]);
+                        return Ok(n);
+                    }
+                }
+                if self.verbose {
+                    eprintln!("[xfer] stale response for cmd 0x{:02x} (want 0x{:02x}), draining", rx[1], cmd);
+                }
+                self.strobe_read_done()?;
+                stale += 1;
             }
         }
         Err(std::io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))

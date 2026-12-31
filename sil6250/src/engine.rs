@@ -4,6 +4,7 @@
 use std::io::{self, Read, Write};
 use std::ptr::NonNull;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -20,7 +21,7 @@ use crate::proto::{
 use crate::psk;
 use crate::secret::SecretBox;
 use crate::transport::{
-    PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_TX_BUF_SIZE, PETAIC_XFER_DEFER_TX_CLEAR,
+    since_boot, sleep_offset, slept_since, PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_TX_BUF_SIZE, PETAIC_XFER_DEFER_TX_CLEAR,
     PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
 };
 
@@ -220,6 +221,32 @@ const IMG_TOTAL: usize = IMG_SIZE + IMG_CKSUM_LEN;
 const SC_RX_OFF: usize = 7; // data window offset in raw mailbox reads
 const SC_TX_MAX: usize = 480;
 const IMG_CTRL_PARAM: u8 = 0x3c;
+/// `capture_through_session` finger_ms sentinel: skip the finger-detect poll.
+const NO_DETECT: u32 = u32::MAX;
+/// After a cold boot the sensor stays in power-on-auth mode for about 180 s and
+/// reports "no finger" (cmd 0x11) even with one present. One image request
+/// ends that mode early. The window covers the firmware timeout with margin.
+const POA_WINDOW: Duration = Duration::from_secs(240);
+/// Failed wakes are retried on later captures, up to this many per wake period.
+const DETECT_WAKE_MAX_TRIES: u32 = 3;
+static DETECT_WAKE: Mutex<DetectWake> = Mutex::new(DetectWake { slept: None, tries: 0, done: false });
+
+/// Finger detection can be blind after power-up or sleep until an image has
+/// been requested. Tracks whether this process did so since the last sleep.
+struct DetectWake {
+    slept: Option<Duration>,
+    tries: u32,
+    done: bool,
+}
+
+impl DetectWake {
+    fn due(&mut self, slept: Duration) -> bool {
+        if self.slept.is_none_or(|last| slept_since(last, slept)) {
+            *self = DetectWake { slept: Some(slept), tries: 0, done: false };
+        }
+        !self.done && self.tries < DETECT_WAKE_MAX_TRIES
+    }
+}
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
@@ -1129,6 +1156,7 @@ impl Engine {
         if self.session.is_some() {
             return Ok(());
         }
+        self.drain_pending()?;
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         self.attempts.clear();
         let result = match self.psk_mode {
@@ -1206,7 +1234,7 @@ impl Engine {
             shared.rec_idx = 0;
             shared.last_head = [0; 16];
 
-            if !poll_finger_state(&mut shared.dev, finger_ms, 0x01)? {
+            if finger_ms != NO_DETECT && !poll_finger_state(&mut shared.dev, finger_ms, 0x01)? {
                 return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
             }
 
@@ -1268,6 +1296,57 @@ impl Engine {
         Ok(())
     }
 
+    /// Discard responses left staged in the mailbox by an earlier session.
+    pub fn drain_pending(&mut self) -> io::Result<u32> {
+        self.shared_mut().dev.drain_pending()
+    }
+
+    /// One raw finger-state poll (cmd 0x11). `None` if the sensor is silent.
+    pub fn poll_state(&mut self) -> Option<u8> {
+        let mut state = [0xffu8];
+        self.shared_mut().dev
+            .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut state, 1, 2, 10)
+            .ok()
+            .map(|_| state[0])
+    }
+
+    /// Request one image without waiting for finger detection.
+    pub fn capture_frame_nodetect(&mut self, img: &mut [u8; IMG_SIZE]) -> io::Result<()> {
+        self.session_ensure()?;
+        let result = self.capture_through_session(img, NO_DETECT);
+        if result.is_err() {
+            img.zeroize();
+            self.session_drop();
+        }
+        result
+    }
+
+    /// Re-enable finger detection with one image request whose frame is
+    /// discarded, at most once per process and sleep cycle once it succeeds.
+    fn wake_finger_detect(&mut self) -> io::Result<()> {
+        let slept = sleep_offset()?;
+        {
+            let mut wake = DETECT_WAKE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !wake.due(slept) {
+                return Ok(());
+            }
+            wake.tries += 1;
+        }
+        let result = SecretBox::<[u8; IMG_SIZE]>::zeroed_bytes()
+            .and_then(|mut frame| self.capture_frame_nodetect(&mut frame));
+        self.shared_mut().dev.check_control()?;
+        match result {
+            Ok(()) => {
+                DETECT_WAKE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).done = true;
+            }
+            Err(error) if self.shared_mut().verbose => {
+                eprintln!("[engine] finger-detect wake failed ({error})");
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
     /// Capture one raw 5120-byte image frame directly into `img`.
     ///
     /// Waits up to `finger_ms` for a finger, lazily (re)establishes the TLS
@@ -1276,6 +1355,13 @@ impl Engine {
     pub fn capture_frame_into(&mut self, img: &mut [u8; IMG_SIZE], finger_ms: u32) -> io::Result<()> {
         for attempt in 0..CAPTURE_ATTEMPTS {
             self.shared_mut().dev.check_control()?;
+            if attempt == 0 {
+                // Right after boot the sensor is known to be blind; later on
+                // only wake it when a wait sees no finger.
+                if since_boot()? <= POA_WINDOW {
+                    self.wake_finger_detect()?;
+                }
+            }
             self.session_ensure()?;
             let fm = if attempt == 0 { finger_ms } else { 3000 };
             match self.capture_through_session(img, fm) {
@@ -1285,6 +1371,7 @@ impl Engine {
                 }
                 Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) && attempt == 0 => {
                     self.shared_mut().dev.check_control()?;
+                    self.wake_finger_detect()?;
                     return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
                 }
                 Err(e) => {
@@ -1324,6 +1411,22 @@ impl Engine {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[test]
+    fn detect_wake_runs_once_per_sleep_cycle_with_bounded_retries() {
+        let mut wake = DetectWake { slept: None, tries: 0, done: false };
+        let awake = Duration::from_secs(5);
+        assert!(wake.due(awake));
+        wake.done = true;
+        assert!(!wake.due(awake));
+        let resumed = awake + Duration::from_secs(30);
+        for _ in 0..DETECT_WAKE_MAX_TRIES {
+            assert!(wake.due(resumed));
+            wake.tries += 1;
+        }
+        assert!(!wake.due(resumed));
+        assert!(wake.due(resumed + Duration::from_secs(1)));
+    }
 
     #[test]
     fn expired_handshake_budget_is_rejected() {
